@@ -19,647 +19,319 @@ package webui
 import (
 	"context"
 	"embed"
-	"encoding/json"
 	"fmt"
-	"io"
 	"io/fs"
 	"net/http"
-	"sort"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/OpenCIDN/cidn/pkg/apis/task/v1alpha1"
 	"github.com/OpenCIDN/cidn/pkg/clientset/versioned"
-	"github.com/OpenCIDN/cidn/pkg/informers/externalversions"
+	informers "github.com/OpenCIDN/cidn/pkg/informers/externalversions/task/v1alpha1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/klog/v2"
 )
 
 //go:embed html/*
 var embedFS embed.FS
 
-// Event represents a server-sent event for the WebUI
-type Event struct {
-	ID   string
-	Type string
-	Data []byte
+// Options configures the WebUI handler.
+type Options struct {
+	// UpdateInterval is how often coalesced changes are pushed to clients.
+	UpdateInterval time.Duration
+	// IdleTimeout is how long the informers keep running after the last client left.
+	// Zero stops them immediately; a negative value keeps them running forever.
+	IdleTimeout time.Duration
 }
 
-// WriteTo writes the event in Server-Sent Events format to the provided writer
-func (e *Event) WriteTo(w io.Writer) (int64, error) {
-	n, err := fmt.Fprintf(w, "id: %s\nevent: %s\ndata: %s\n\n", e.ID, e.Type, e.Data)
-	return int64(n), err
+// NewHandler returns an http.Handler serving the WebUI and its API.
+//
+// Blob and Chunk informers are started when the first client connects and stopped
+// IdleTimeout after the last one leaves, so an unused WebUI holds no cache and no watch.
+func NewHandler(client versioned.Interface, opts Options) http.Handler {
+	return newHub(client, opts).handler()
 }
 
-// NewHandler returns an http.Handler serving the WebUI and API endpoints
-func NewHandler(client versioned.Interface, updateInterval time.Duration) http.Handler {
-	sharedInformerFactory := externalversions.NewSharedInformerFactory(client, 0)
-	mux := http.NewServeMux()
+func newHub(client versioned.Interface, opts Options) *hub {
+	if opts.UpdateInterval <= 0 {
+		opts.UpdateInterval = time.Second
+	}
+	return &hub{client: client, opts: opts}
+}
 
+func (h *hub) handler() http.Handler {
 	subFS, err := fs.Sub(embedFS, "html")
 	if err != nil {
 		panic(fmt.Errorf("failed to get sub filesystem: %v", err))
 	}
 
-	// Serve static files
+	mux := http.NewServeMux()
 	mux.Handle("/", http.FileServer(http.FS(subFS)))
-
-	// Add API endpoints
-	blobInformer := sharedInformerFactory.Task().V1alpha1().Blobs()
-	blobInformerInstance := blobInformer.Informer()
-	go blobInformerInstance.RunWithContext(context.Background())
-
-	chunkInformer := sharedInformerFactory.Task().V1alpha1().Chunks()
-	chunkInformerInstance := chunkInformer.Informer()
-	go chunkInformerInstance.RunWithContext(context.Background())
-
-	mux.HandleFunc("/api/events", func(w http.ResponseWriter, r *http.Request) {
-		ctx, cancel := context.WithCancel(r.Context())
-		// Set headers for Server-Sent Events
-		w.Header().Set("Content-Type", "text/event-stream")
-		w.Header().Set("Cache-Control", "no-cache")
-		w.Header().Set("Connection", "keep-alive")
-
-		// Channel for direct updates
-		updates := make(chan Event, 4)
-
-		bufferUpdates := make(chan Event, 4)
-
-		defer cancel()
-
-		// Track group for aggregation
-		groups := map[string]map[string]*entry{}
-		groupMutex := &sync.RWMutex{}
-		ticker := time.NewTicker(updateInterval)
-		defer ticker.Stop()
-
-		// Helper function to delete a group aggregate
-
-		addToUpdates := func(e Event) {
-			select {
-			case updates <- e:
-			case <-ctx.Done():
-			}
-		}
-		addToBufferUpdates := func(e Event) {
-			select {
-			case bufferUpdates <- e:
-			case <-ctx.Done():
-			}
-		}
-
-		createGroupEvent := func(group string, name string, e *entry) Event {
-			groupMutex.Lock()
-			defer groupMutex.Unlock()
-			if groups[group] == nil {
-				groups[group] = make(map[string]*entry)
-			}
-
-			if e != nil {
-				groups[group][name] = e
-			}
-
-			aggregate := aggregateEntries(group, groups[group])
-			event := Event{
-				Type: "UPDATE",
-				ID:   "group:" + group,
-			}
-			data, _ := json.Marshal(aggregate)
-			event.Data = data
-			return event
-		}
-
-		// Helper function to remove blob from group and update or delete group aggregate
-		removeFromGroup := func(group string, name string) Event {
-			groupMutex.Lock()
-			defer groupMutex.Unlock()
-			if _, exists := groups[group]; !exists {
-				event := Event{Type: "DELETE", ID: "group:" + group}
-				return event
-			}
-
-			delete(groups[group], name)
-			if len(groups[group]) == 0 {
-				event := Event{Type: "DELETE", ID: "group:" + group}
-				return event
-			}
-
-			aggregate := aggregateEntries(group, groups[group])
-			event := Event{
-				Type: "UPDATE",
-				ID:   "group:" + group,
-			}
-			data, _ := json.Marshal(aggregate)
-			event.Data = data
-			return event
-		}
-
-		resourceEventHandlerRegistration, err := blobInformerInstance.AddEventHandler(&cache.ResourceEventHandlerFuncs{
-			AddFunc: func(obj interface{}) {
-				if ctx.Err() != nil {
-					return
-				}
-				blob, ok := obj.(*v1alpha1.Blob)
-				if !ok {
-					return
-				}
-
-				if blob.Annotations == nil {
-					return
-				}
-
-				displayName := blob.Annotations[v1alpha1.WebuiDisplayNameAnnotation]
-				if displayName == "" {
-					return
-				}
-
-				e := blobToEntry(blob)
-				event := createEvent("ADD", blob.Name, e)
-				addToUpdates(event)
-
-				// Track group membership
-				if group := blob.Annotations[v1alpha1.WebuiGroupAnnotation]; group != "" {
-					groupEvent := createGroupEvent(group, blob.Name, e)
-					addToUpdates(groupEvent)
-				}
-			},
-			UpdateFunc: func(oldObj, newObj interface{}) {
-				if ctx.Err() != nil {
-					return
-				}
-				oldBlob, ok := oldObj.(*v1alpha1.Blob)
-				if !ok {
-					return
-				}
-				newBlob, ok := newObj.(*v1alpha1.Blob)
-				if !ok {
-					return
-				}
-
-				if oldBlob.Annotations == nil {
-					return
-				}
-
-				if newBlob.Annotations == nil {
-					return
-				}
-
-				displayName := newBlob.Annotations[v1alpha1.WebuiDisplayNameAnnotation]
-				if displayName == "" {
-					return
-				}
-
-				e := blobToEntry(newBlob)
-				event := createEvent("UPDATE", newBlob.Name, e)
-
-				needBuffer := oldBlob.Status.Phase == newBlob.Status.Phase && newBlob.Status.Progress != newBlob.Status.Total
-				if needBuffer {
-					addToBufferUpdates(event)
-				} else {
-					addToUpdates(event)
-				}
-
-				// Update group membership
-				oldGroup := oldBlob.Annotations[v1alpha1.WebuiGroupAnnotation]
-				newGroup := newBlob.Annotations[v1alpha1.WebuiGroupAnnotation]
-
-				// Remove from old group if changed
-				if oldGroup != "" && oldGroup != newGroup {
-					removeFromGroup(oldGroup, newBlob.Name)
-				}
-
-				// Add to new group
-				if newGroup != "" {
-					groupEvent := createGroupEvent(newGroup, newBlob.Name, e)
-					if needBuffer {
-						addToBufferUpdates(groupEvent)
-					} else {
-						addToUpdates(groupEvent)
-					}
-
-				}
-			},
-			DeleteFunc: func(obj interface{}) {
-				if ctx.Err() != nil {
-					return
-				}
-				blob, ok := obj.(*v1alpha1.Blob)
-				if !ok {
-					return
-				}
-
-				if blob.Annotations == nil {
-					return
-				}
-
-				displayName := blob.Annotations[v1alpha1.WebuiDisplayNameAnnotation]
-				if displayName == "" {
-					return
-				}
-
-				e := blobToEntry(blob)
-				event := createEvent("DELETE", blob.Name, e)
-				addToBufferUpdates(event)
-
-				// Remove from group
-				if group := blob.Annotations[v1alpha1.WebuiGroupAnnotation]; group != "" {
-					groupEvent := removeFromGroup(group, blob.Name)
-					addToBufferUpdates(groupEvent)
-				}
-			},
-		})
-		if err != nil {
-			http.Error(w, fmt.Sprintf("Failed to add event handler: %v", err), http.StatusInternalServerError)
-			return
-		}
-		defer blobInformerInstance.RemoveEventHandler(resourceEventHandlerRegistration)
-
-		// Add Chunk event handlers
-		chunkEventHandlerRegistration, err := chunkInformerInstance.AddEventHandler(&cache.ResourceEventHandlerFuncs{
-			AddFunc: func(obj interface{}) {
-				if ctx.Err() != nil {
-					return
-				}
-				chunk, ok := obj.(*v1alpha1.Chunk)
-				if !ok {
-					return
-				}
-
-				if chunk.Annotations == nil {
-					return
-				}
-
-				displayName := chunk.Annotations[v1alpha1.WebuiDisplayNameAnnotation]
-				if displayName == "" {
-					return
-				}
-
-				e := chunkToEntry(chunk)
-				event := createEvent("ADD", chunk.Name, e)
-				addToUpdates(event)
-
-				// Track group membership
-				if group := chunk.Annotations[v1alpha1.WebuiGroupAnnotation]; group != "" {
-					groupEvent := createGroupEvent(group, chunk.Name, e)
-					addToUpdates(groupEvent)
-				}
-			},
-			UpdateFunc: func(oldObj, newObj interface{}) {
-				if ctx.Err() != nil {
-					return
-				}
-				oldChunk, ok := oldObj.(*v1alpha1.Chunk)
-				if !ok {
-					return
-				}
-				newChunk, ok := newObj.(*v1alpha1.Chunk)
-				if !ok {
-					return
-				}
-
-				if oldChunk.Annotations == nil {
-					return
-				}
-
-				if newChunk.Annotations == nil {
-					return
-				}
-
-				displayName := newChunk.Annotations[v1alpha1.WebuiDisplayNameAnnotation]
-				if displayName == "" {
-					return
-				}
-
-				e := chunkToEntry(newChunk)
-				event := createEvent("UPDATE", newChunk.Name, e)
-				needBuffer := oldChunk.Status.Phase == newChunk.Status.Phase && newChunk.Status.Progress != newChunk.Spec.Total
-				if needBuffer {
-					addToBufferUpdates(event)
-				} else {
-					addToUpdates(event)
-				}
-
-				// Update group membership
-				oldGroup := oldChunk.Annotations[v1alpha1.WebuiGroupAnnotation]
-				newGroup := newChunk.Annotations[v1alpha1.WebuiGroupAnnotation]
-
-				// Remove from old group if changed
-				if oldGroup != "" && oldGroup != newGroup {
-					groupEvent := removeFromGroup(oldGroup, newChunk.Name)
-					if needBuffer {
-						addToBufferUpdates(groupEvent)
-					} else {
-						addToUpdates(groupEvent)
-					}
-				}
-
-				// Add to new group
-				if newGroup != "" {
-					groupEvent := createGroupEvent(newGroup, newChunk.Name, e)
-					if needBuffer {
-						addToBufferUpdates(groupEvent)
-					} else {
-						addToUpdates(groupEvent)
-					}
-				}
-			},
-			DeleteFunc: func(obj interface{}) {
-				if ctx.Err() != nil {
-					return
-				}
-				chunk, ok := obj.(*v1alpha1.Chunk)
-				if !ok {
-					return
-				}
-
-				if chunk.Annotations == nil {
-					return
-				}
-
-				displayName := chunk.Annotations[v1alpha1.WebuiDisplayNameAnnotation]
-				if displayName == "" {
-					return
-				}
-
-				e := chunkToEntry(chunk)
-				event := createEvent("DELETE", chunk.Name, e)
-				addToUpdates(event)
-
-				// Remove from group
-				if group := chunk.Annotations[v1alpha1.WebuiGroupAnnotation]; group != "" {
-					groupEvent := removeFromGroup(group, chunk.Name)
-					addToBufferUpdates(groupEvent)
-				}
-			},
-		})
-		if err != nil {
-			http.Error(w, fmt.Sprintf("Failed to add chunk event handler: %v", err), http.StatusInternalServerError)
-			return
-		}
-		defer chunkInformerInstance.RemoveEventHandler(chunkEventHandlerRegistration)
-
-		bufferUpdateMap := map[string]*Event{}
-		// Stream updates to client
-		flusher := w.(http.Flusher)
-		for {
-			select {
-			case <-ticker.C:
-				if len(bufferUpdateMap) != 0 {
-					for _, event := range bufferUpdateMap {
-						if event == nil {
-							continue
-						}
-						_, err := event.WriteTo(w)
-						if err != nil {
-							fmt.Printf("Error writing event: %v\n", err)
-							return
-						}
-					}
-					flusher.Flush()
-					clear(bufferUpdateMap)
-				}
-			case event := <-bufferUpdates:
-				bufferUpdateMap[event.ID] = &event
-			case event := <-updates:
-				bufferUpdateMap[event.ID] = nil
-				_, err := event.WriteTo(w)
-				if err != nil {
-					fmt.Printf("Error writing event: %v\n", err)
-					return
-				}
-				flusher.Flush()
-			case <-ctx.Done():
-				return // Client disconnected
-			}
-		}
-	})
-
+	mux.HandleFunc("GET /api/events", h.serveEvents)
+	mux.HandleFunc("GET /api/groups/{name}", h.serveGroup)
 	return mux
 }
 
-// createEvent constructs an Event for a given blob and event type
-func createEvent(eventType string, id string, e *entry) Event {
-	event := Event{
-		Type: eventType,
-		ID:   id,
-	}
-	if eventType != "DELETE" {
-		data, _ := json.Marshal(e)
-		event.Data = data
-	}
-	return event
+// hub owns the lifecycle of the informers and the Store they feed.
+type hub struct {
+	client versioned.Interface
+	opts   Options
+
+	mu        sync.Mutex
+	refs      int
+	run       *run
+	idleTimer *time.Timer
 }
 
-// entryMemberInfo holds information about a member (blob or chunk) in a group
-type entryMemberInfo struct {
-	ID    string `json:"id"`
-	Name  string `json:"name"`
-	Phase string `json:"phase"`
+// run is one start of the informers.
+type run struct {
+	store  *Store
+	synced chan struct{}
+	cancel context.CancelFunc
 }
 
-// entry is a unified view of Blob or Chunk for the WebUI
-// Only relevant fields are exposed
-type entry struct {
-	Name    string            `json:"name,omitempty"`
-	Group   string            `json:"group,omitempty"`
-	Tags    []string          `json:"tags,omitempty"`
-	Members []entryMemberInfo `json:"members,omitempty"` // For group aggregates: list of member info
-
-	Total        int64 `json:"total"`
-	ChunksNumber int64 `json:"chunksNumber"`
-
-	Phase           string `json:"phase"`
-	Progress        int64  `json:"progress"`
-	PendingChunks   int64  `json:"pendingChunks,omitempty"`
-	RunningChunks   int64  `json:"runningChunks,omitempty"`
-	SucceededChunks int64  `json:"succeededChunks,omitempty"`
-	FailedChunks    int64  `json:"failedChunks,omitempty"`
-
-	Errors []string `json:"errors,omitempty"`
-
-	groupIgnoreSize bool `json:"-"`
+// acquire returns the running informers, starting them if needed.
+// Every acquire must be followed by a release.
+func (h *hub) acquire() *run {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.refs++
+	if h.idleTimer != nil {
+		h.idleTimer.Stop()
+		h.idleTimer = nil
+	}
+	if h.run == nil {
+		h.run = h.start()
+	}
+	return h.run
 }
 
-// parseTagsFromAnnotation parses a comma-separated list of tags from an annotation value
-func parseTagsFromAnnotation(tagsStr string) []string {
-	if tagsStr == "" {
-		return nil
+func (h *hub) release() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.refs--
+	if h.refs > 0 || h.run == nil || h.opts.IdleTimeout < 0 {
+		return
 	}
-	tags := strings.Split(tagsStr, ",")
-	result := make([]string, 0, len(tags))
-	for _, tag := range tags {
-		if trimmed := strings.TrimSpace(tag); trimmed != "" {
-			result = append(result, trimmed)
-		}
+	if h.opts.IdleTimeout == 0 {
+		h.stopLocked(h.run)
+		return
 	}
-	if len(result) == 0 {
-		return nil
-	}
-
-	sort.Strings(result)
-	return result
+	r := h.run
+	h.idleTimer = time.AfterFunc(h.opts.IdleTimeout, func() {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		h.stopLocked(r)
+	})
 }
 
-// blobToEntry converts a Blob to an entry for the WebUI
-func blobToEntry(blob *v1alpha1.Blob) *entry {
-	e := &entry{}
-
-	// Set metadata
-	if blob.Annotations != nil {
-		if dn := blob.Annotations[v1alpha1.WebuiDisplayNameAnnotation]; dn != "" {
-			e.Name = dn
-		}
-		e.Group = blob.Annotations[v1alpha1.WebuiGroupAnnotation]
-		e.Tags = parseTagsFromAnnotation(blob.Annotations[v1alpha1.WebuiTagAnnotation])
+// stopLocked stops r if it is still current and unused. h.mu must be held.
+func (h *hub) stopLocked(r *run) {
+	if h.refs == 0 && h.run == r {
+		klog.V(2).Info("No WebUI clients left, stopping informers")
+		r.cancel()
+		h.run = nil
+		// The fired timer's closure references r; drop it so the Store can be collected.
+		h.idleTimer = nil
 	}
-
-	if e.Name == "" {
-		e.Name = blob.Name
-	}
-
-	e.Progress = blob.Status.Progress
-	e.ChunksNumber = blob.Spec.ChunksNumber
-	e.Phase = string(blob.Status.Phase)
-	e.PendingChunks = blob.Status.PendingChunks
-	e.RunningChunks = blob.Status.RunningChunks
-	e.SucceededChunks = blob.Status.SucceededChunks
-	e.FailedChunks = blob.Status.FailedChunks
-
-	if blob.Status.Total > 0 {
-		e.Total = blob.Status.Total
-	}
-
-	if e.Progress == 0 &&
-		e.RunningChunks == 0 &&
-		e.FailedChunks == 0 &&
-		e.SucceededChunks == 0 {
-		if e.Phase == string(v1alpha1.BlobPhaseRunning) {
-			e.Phase = string(v1alpha1.BlobPhasePending)
-		}
-		if e.Phase == string(v1alpha1.BearerPhaseFailed) {
-			e.ChunksNumber = 0
-		}
-	}
-
-	if len(blob.Status.Conditions) > 0 {
-		e.Errors = make([]string, 0, len(blob.Status.Conditions))
-		for _, condition := range blob.Status.Conditions {
-			e.Errors = append(e.Errors, fmt.Sprintf("%s: %s", condition.Type, condition.Message))
-		}
-	}
-
-	return e
 }
 
-// chunkToEntry converts a Chunk to an entry for the WebUI
-func chunkToEntry(chunk *v1alpha1.Chunk) *entry {
-	e := &entry{}
+// start runs Blob and Chunk informers feeding a new Store. h.mu must be held.
+func (h *hub) start() *run {
+	klog.V(2).Info("Starting WebUI informers")
+	ctx, cancel := context.WithCancel(context.Background())
+	r := &run{
+		store:  NewStore(),
+		synced: make(chan struct{}),
+		cancel: cancel,
+	}
 
-	// Set metadata
-	if chunk.Annotations != nil {
-		if dn := chunk.Annotations[v1alpha1.WebuiDisplayNameAnnotation]; dn != "" {
-			e.Name = dn
+	blobInformer := informers.NewBlobInformer(h.client, 0, cache.Indexers{})
+	_ = blobInformer.SetTransform(trimBlob)
+	_, _ = blobInformer.AddEventHandler(storeHandler(r.store, func(obj any) (string, *Entry, bool) {
+		blob, ok := obj.(*v1alpha1.Blob)
+		if !ok {
+			return "", nil, false
 		}
-		e.Group = chunk.Annotations[v1alpha1.WebuiGroupAnnotation]
+		return blobID(blob.Name), blobToEntry(blob), true
+	}, nil))
 
-		if ignoreSize := chunk.Annotations[v1alpha1.WebuiGroupIgnoreSizeAnnotation]; ignoreSize == "true" {
-			e.groupIgnoreSize = true
+	chunkInformer := informers.NewChunkInformer(h.client, 0, cache.Indexers{})
+	_ = chunkInformer.SetTransform(trimChunk)
+	_, _ = chunkInformer.AddEventHandler(storeHandler(r.store, func(obj any) (string, *Entry, bool) {
+		chunk, ok := obj.(*v1alpha1.Chunk)
+		if !ok {
+			return "", nil, false
 		}
+		return chunkID(chunk.Name), chunkToEntry(chunk), true
+	}, func(obj any, deleted bool) {
+		chunk, ok := obj.(*v1alpha1.Chunk)
+		if !ok {
+			return
+		}
+		if deleted {
+			r.store.ObserveChunk(chunk.Name, nil)
+			return
+		}
+		st := chunkStateOf(chunk)
+		r.store.ObserveChunk(chunk.Name, &st)
+	}))
 
-		e.Tags = parseTagsFromAnnotation(chunk.Annotations[v1alpha1.WebuiTagAnnotation])
-	}
-	if e.Name == "" {
-		e.Name = chunk.Name
-	}
-
-	e.Progress = chunk.Status.Progress
-	if chunk.Spec.Total > 0 {
-		e.Total = chunk.Spec.Total
-	}
-	if chunk.Status.Phase == v1alpha1.ChunkPhaseFailed && chunk.Status.Retryable {
-		e.Phase = string(v1alpha1.ChunkPhaseRunning)
-	} else {
-		e.Phase = string(chunk.Status.Phase)
-		if len(chunk.Status.Conditions) > 0 {
-			e.Errors = make([]string, 0, len(chunk.Status.Conditions))
-			for _, condition := range chunk.Status.Conditions {
-				e.Errors = append(e.Errors, fmt.Sprintf("%s: %s", condition.Type, condition.Message))
+	go blobInformer.RunWithContext(ctx)
+	go chunkInformer.RunWithContext(ctx)
+	go func() {
+		if cache.WaitForCacheSync(ctx.Done(), blobInformer.HasSynced, chunkInformer.HasSynced) {
+			close(r.synced)
+		}
+	}()
+	go func() {
+		ticker := time.NewTicker(h.opts.UpdateInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				r.store.Flush()
 			}
 		}
-	}
-	return e
+	}()
+	return r
 }
 
-// aggregateEntries aggregates multiple entries into a single group entry
-func aggregateEntries(groupName string, entries map[string]*entry) *entry {
-	aggregate := &entry{
-		Name:    groupName,
-		Members: make([]entryMemberInfo, 0, len(entries)),
-	}
-
-	var totalProgress int64
-	var totalChunks int64
-	var pendingChunks int64
-	var runningChunks int64
-	var succeededChunks int64
-	var failedChunks int64
-	var idleChunks int64
-	var hasFailed bool
-	var hasRunning bool
-	var hasPending bool
-
-	for uid, e := range entries {
-		aggregate.Members = append(aggregate.Members, entryMemberInfo{
-			ID:    uid,
-			Name:  e.Name,
-			Phase: e.Phase,
-		})
-
-		switch e.Phase {
-		case "Failed":
-			hasFailed = true
-		case "Running":
-			hasRunning = true
-		case "Pending":
-			hasPending = true
+// storeHandler mirrors informer events into the Store.
+// convert returns the entry id and the entry, or a nil entry if the object is not shown.
+// observe, if set, sees every object, shown or not.
+func storeHandler(store *Store, convert func(obj any) (string, *Entry, bool), observe func(obj any, deleted bool)) cache.ResourceEventHandler {
+	upsert := func(obj any) {
+		if observe != nil {
+			observe(obj, false)
 		}
-
-		if e.groupIgnoreSize {
-			continue
+		id, e, ok := convert(obj)
+		if !ok {
+			return
 		}
-
-		totalProgress += e.Progress
-		totalChunks += e.ChunksNumber
-		pendingChunks += e.PendingChunks
-		runningChunks += e.RunningChunks
-		succeededChunks += e.SucceededChunks
-		failedChunks += e.FailedChunks
-		idleChunks += e.ChunksNumber - (e.PendingChunks + e.RunningChunks + e.SucceededChunks + e.FailedChunks)
+		if e == nil {
+			store.Delete(id)
+			return
+		}
+		store.Upsert(e)
 	}
-
-	sort.Slice(aggregate.Members, func(i, j int) bool {
-		return aggregate.Members[i].Name < aggregate.Members[j].Name
-	})
-
-	aggregate.Progress = totalProgress
-	aggregate.ChunksNumber = totalChunks
-	aggregate.PendingChunks = pendingChunks
-	aggregate.RunningChunks = runningChunks
-	aggregate.SucceededChunks = succeededChunks
-	aggregate.FailedChunks = failedChunks
-
-	completed := pendingChunks == 0 && runningChunks == 0 && idleChunks == 0 && !hasRunning && !hasPending
-
-	switch {
-	case completed && (hasFailed || failedChunks > 0):
-		aggregate.Phase = "Failed"
-	case completed:
-		aggregate.Phase = "Succeeded"
-	case !hasRunning && hasPending:
-		aggregate.Phase = "Pending"
-	default:
-		aggregate.Phase = "Running"
+	return cache.ResourceEventHandlerFuncs{
+		AddFunc: upsert,
+		UpdateFunc: func(_, newObj any) {
+			upsert(newObj)
+		},
+		DeleteFunc: func(obj any) {
+			if tombstone, ok := obj.(cache.DeletedFinalStateUnknown); ok {
+				obj = tombstone.Obj
+			}
+			if observe != nil {
+				observe(obj, true)
+			}
+			if id, _, ok := convert(obj); ok {
+				store.Delete(id)
+			}
+		},
 	}
+}
 
-	return aggregate
+// trimMeta keeps only the metadata the WebUI reads.
+func trimMeta(m *metav1.ObjectMeta) (metav1.ObjectMeta, bool) {
+	out := metav1.ObjectMeta{
+		Name:              m.Name,
+		Namespace:         m.Namespace,
+		UID:               m.UID,
+		ResourceVersion:   m.ResourceVersion,
+		CreationTimestamp: m.CreationTimestamp,
+	}
+	if blob, ok := m.Annotations[blobNameAnnotation]; ok {
+		out.Annotations = map[string]string{blobNameAnnotation: blob}
+	}
+	if m.Annotations[v1alpha1.WebuiDisplayNameAnnotation] == "" {
+		return out, false
+	}
+	if out.Annotations == nil {
+		out.Annotations = map[string]string{}
+	}
+	for _, key := range []string{
+		v1alpha1.WebuiDisplayNameAnnotation,
+		v1alpha1.WebuiGroupAnnotation,
+		v1alpha1.WebuiGroupIgnoreSizeAnnotation,
+		v1alpha1.WebuiTagAnnotation,
+		v1alpha1.ReleaseTTLAnnotation,
+	} {
+		if v, ok := m.Annotations[key]; ok {
+			out.Annotations[key] = v
+		}
+	}
+	return out, true
+}
+
+// trimBlob strips a Blob down to the fields the WebUI reads before it enters the informer cache.
+func trimBlob(obj any) (any, error) {
+	blob, ok := obj.(*v1alpha1.Blob)
+	if !ok {
+		return obj, nil
+	}
+	meta, shown := trimMeta(&blob.ObjectMeta)
+	out := &v1alpha1.Blob{ObjectMeta: meta}
+	if !shown {
+		return out, nil
+	}
+	out.Spec.ChunksNumber = blob.Spec.ChunksNumber
+	out.Spec.Priority = blob.Spec.Priority
+	out.Spec.MaximumRetry = blob.Spec.MaximumRetry
+	if len(blob.Spec.Source) > 0 {
+		// Keep only the host: URLs may carry tokens and are long.
+		out.Spec.Source = make([]v1alpha1.BlobSource, len(blob.Spec.Source))
+		for i, src := range blob.Spec.Source {
+			out.Spec.Source[i].URL = sourceHost(src.URL)
+		}
+	}
+	out.Status = v1alpha1.BlobStatus{
+		HandlerName:     blob.Status.HandlerName,
+		Retry:           blob.Status.Retry,
+		CompletionTime:  blob.Status.CompletionTime,
+		Phase:           blob.Status.Phase,
+		Total:           blob.Status.Total,
+		Progress:        blob.Status.Progress,
+		PendingChunks:   blob.Status.PendingChunks,
+		RunningChunks:   blob.Status.RunningChunks,
+		SucceededChunks: blob.Status.SucceededChunks,
+		FailedChunks:    blob.Status.FailedChunks,
+		Conditions:      blob.Status.Conditions,
+	}
+	return out, nil
+}
+
+// trimChunk strips a Chunk down to the fields the WebUI reads before it enters the informer cache.
+func trimChunk(obj any) (any, error) {
+	chunk, ok := obj.(*v1alpha1.Chunk)
+	if !ok {
+		return obj, nil
+	}
+	meta, shown := trimMeta(&chunk.ObjectMeta)
+	out := &v1alpha1.Chunk{ObjectMeta: meta}
+	// Runner throughput and source status codes are tracked for every chunk.
+	out.Status.HandlerName = chunk.Status.HandlerName
+	out.Status.Phase = chunk.Status.Phase
+	out.Status.Progress = chunk.Status.Progress
+	if chunk.Status.SourceResponse != nil {
+		out.Status.SourceResponse = &v1alpha1.ChunkHTTPResponse{StatusCode: chunk.Status.SourceResponse.StatusCode}
+	}
+	if !shown {
+		return out, nil
+	}
+	out.Spec.Total = chunk.Spec.Total
+	out.Spec.Priority = chunk.Spec.Priority
+	out.Spec.MaximumRetry = chunk.Spec.MaximumRetry
+	// Keep only the host: URLs may carry tokens and are long.
+	out.Spec.Source.Request.URL = sourceHost(chunk.Spec.Source.Request.URL)
+	out.Status.Retry = chunk.Status.Retry
+	out.Status.CompletionTime = chunk.Status.CompletionTime
+	out.Status.Retryable = chunk.Status.Retryable
+	out.Status.Conditions = chunk.Status.Conditions
+	return out, nil
 }

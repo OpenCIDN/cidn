@@ -17,6 +17,7 @@ limitations under the License.
 package webui
 
 import (
+	"compress/gzip"
 	"context"
 	"fmt"
 	"net/http"
@@ -38,6 +39,7 @@ type flagpole struct {
 	InsecureSkipTLSVerify bool
 	Port                  int
 	UpdateInterval        time.Duration
+	IdleTimeout           time.Duration
 }
 
 func NewWebUICommand(ctx context.Context) *cobra.Command {
@@ -65,10 +67,14 @@ func NewWebUICommand(ctx context.Context) *cobra.Command {
 				return fmt.Errorf("error creating clientset: %v", err)
 			}
 
-			handler := webui.NewHandler(clientset, flags.UpdateInterval)
+			handler := webui.NewHandler(clientset, webui.Options{
+				UpdateInterval: flags.UpdateInterval,
+				IdleTimeout:    flags.IdleTimeout,
+			})
 			server := &http.Server{
-				Addr:    fmt.Sprintf(":%d", flags.Port),
-				Handler: handlers.CompressHandler(handler),
+				Addr: fmt.Sprintf(":%d", flags.Port),
+				// Event streams are compressed per client; the fastest level keeps that cheap.
+				Handler: handlers.CompressHandlerLevel(handler, gzip.BestSpeed),
 			}
 
 			go func() {
@@ -90,5 +96,6 @@ func NewWebUICommand(ctx context.Context) *cobra.Command {
 	cmd.Flags().BoolVar(&flags.InsecureSkipTLSVerify, "insecure-skip-tls-verify", false, "If true, the server's certificate will not be checked for validity. This will make your HTTPS connections insecure")
 	cmd.Flags().IntVar(&flags.Port, "port", 8080, "The port to serve the web UI on")
 	cmd.Flags().DurationVar(&flags.UpdateInterval, "update-interval", 1*time.Second, "The rate at which the WebUI pushes events to the frontend")
+	cmd.Flags().DurationVar(&flags.IdleTimeout, "idle-timeout", 5*time.Minute, "How long to keep watching resources after the last WebUI client disconnects; 0 stops immediately, negative never stops")
 	return cmd
 }
