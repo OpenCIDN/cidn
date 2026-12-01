@@ -16,6 +16,8 @@ const DEFAULT_ORDER = {
 };
 
 const $ = id => document.getElementById(id);
+// apiURL is relative to the page, so the UI works under any path prefix (e.g. behind a proxy at /cidn/).
+const apiURL = path => 'api/' + path;
 const els = {
     list: $('list'), empty: $('empty'), conn: $('conn'), summary: $('summary'),
     phaseTabs: $('phase-tabs'), kinds: $('kinds'), q: $('q'), tagSelect: $('tag-select'),
@@ -829,7 +831,7 @@ function renderMembers(box, name) {
     if (membersFor === name) { fill(); return; }
     membersFor = name;
     box.replaceChildren(el('p', '', 'Loading…'));
-    fetch('/api/groups/' + encodeURIComponent(name))
+    fetch(apiURL('groups/' + encodeURIComponent(name)))
         .then(r => r.json())
         .then(list => { if (membersFor === name) { membersCache = list; fill(); } })
         .catch(err => box.replaceChildren(el('p', 'err', String(err))));
@@ -877,7 +879,7 @@ function applySelection() {
         openDrawer(id);
     } else if (id.startsWith('group:')) {
         openDrawer(id, null);
-        fetch('/api/groups/' + encodeURIComponent(id.slice(6))).then(r => r.json()).then(list => {
+        fetch(apiURL('groups/' + encodeURIComponent(id.slice(6)))).then(r => r.json()).then(list => {
             if (selectedId === id && list.length) {
                 const done = list.filter(m => m.phase === 'Succeeded').length;
                 selectedEntry = { id, kind: 'group', name: id.slice(6), phase: done === list.length ? 'Succeeded' : 'Running', updated: Date.now(), members: { total: list.length } };
@@ -956,7 +958,7 @@ function connect() {
     if (es) es.close();
     beginLoad();
     setConn('connecting', 'loading');
-    const src = new EventSource('/api/events?' + serverQuery().toString());
+    const src = new EventSource(apiURL('events?' + serverQuery().toString()));
     es = src;
     const json = fn => ev => {
         if (es !== src) return;

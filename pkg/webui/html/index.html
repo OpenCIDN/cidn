@@ -4,6 +4,13 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
+    <script>
+        // Assets and the API are relative to the page; opened as /prefix without a trailing slash
+        // they would resolve against the parent path, so add the slash first.
+        if (!/(\/|\.html)$/.test(location.pathname)) {
+            location.replace(location.pathname + '/' + location.search + location.hash);
+        }
+    </script>
     <title>CIDN</title>
     <link rel="stylesheet" href="app.css">
 </head>
