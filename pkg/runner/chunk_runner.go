@@ -909,9 +909,15 @@ func (r *ChunkRunner) handleSha256AndFinalize(continues <-chan struct{}, chunk *
 	stopWaiting()
 }
 
+// partialWaitMaxInterval caps the backoff between polls of the previous chunk, so
+// many waiting chunks do not flood the apiserver.
+var partialWaitMaxInterval = 10 * time.Second
+
 func (r *ChunkRunner) waitForPartialChunk(s *state, swmr ioswmr.SWMR, etags []string) {
 	chunks := r.client.TaskV1alpha1().Chunks()
 	var lastOwnershipCheck time.Time
+	pollInterval := time.Second
+	var lastPhase v1alpha1.ChunkPhase
 	for {
 		chunk := s.Get()
 		if time.Since(lastOwnershipCheck) >= r.updateDuration {
@@ -942,8 +948,13 @@ func (r *ChunkRunner) waitForPartialChunk(s *state, swmr ioswmr.SWMR, etags []st
 		}
 
 		if pchunk.Status.Phase != v1alpha1.ChunkPhaseSucceeded {
-			klog.Infof("Waiting for partial chunk %s to succeed for chunk %s", pchunk.Name, chunk.Name)
-			time.Sleep(time.Second)
+			if pchunk.Status.Phase != lastPhase {
+				lastPhase = pchunk.Status.Phase
+				pollInterval = time.Second
+				klog.Infof("Waiting for partial chunk %s (%s) to succeed for chunk %s", pchunk.Name, pchunk.Status.Phase, chunk.Name)
+			}
+			time.Sleep(min(pollInterval, partialWaitMaxInterval))
+			pollInterval *= 2
 			continue
 		}
 		if len(pchunk.Status.Sha256Partial) == 0 {
@@ -1173,7 +1184,23 @@ func (r *ChunkRunner) handlePending(ctx context.Context, chunks []*v1alpha1.Chun
 	return stats, nil
 }
 
-// getPendingList returns pending Chunks by priority descending, retry ascending, and random order within each tier.
+// pendingShuffleWindow bounds how far getPendingList moves a chunk from its
+// oldest-first position. A small window spreads runners over the head of the
+// queue without letting new chunks overtake old ones, so a blob's parts still
+// run roughly in order and blobs finish one after another.
+var pendingShuffleWindow = 32
+
+// chunkQueueTime is when a chunk joined the pending queue: its last completion
+// for a retried chunk, else its creation.
+func chunkQueueTime(chunk *v1alpha1.Chunk) time.Time {
+	if chunk.Status.CompletionTime != nil {
+		return chunk.Status.CompletionTime.Time
+	}
+	return chunk.CreationTimestamp.Time
+}
+
+// getPendingList returns pending Chunks by priority descending, retry ascending and
+// oldest first, shuffled only within small windows of each tier.
 func (r *ChunkRunner) getPendingList() ([]*v1alpha1.Chunk, error) {
 	chunks, err := r.chunkInformer.Lister().List(labels.Everything())
 	if err != nil {
@@ -1199,10 +1226,17 @@ func (r *ChunkRunner) getPendingList() ([]*v1alpha1.Chunk, error) {
 		if a.Spec.Priority != b.Spec.Priority {
 			return a.Spec.Priority > b.Spec.Priority
 		}
-
-		return a.Status.Retry < b.Status.Retry
+		if a.Status.Retry != b.Status.Retry {
+			return a.Status.Retry < b.Status.Retry
+		}
+		atime, btime := chunkQueueTime(a), chunkQueueTime(b)
+		if !atime.Equal(btime) {
+			return atime.Before(btime)
+		}
+		return a.Name < b.Name
 	})
 
+	window := max(pendingShuffleWindow, 1)
 	for start := 0; start < len(pendingChunks); {
 		end := start + 1
 		for end < len(pendingChunks) &&
@@ -1210,10 +1244,12 @@ func (r *ChunkRunner) getPendingList() ([]*v1alpha1.Chunk, error) {
 			pendingChunks[end].Status.Retry == pendingChunks[start].Status.Retry {
 			end++
 		}
-		tier := pendingChunks[start:end]
-		rand.Shuffle(len(tier), func(left, right int) {
-			tier[left], tier[right] = tier[right], tier[left]
-		})
+		for from := start; from < end; from += window {
+			part := pendingChunks[from:min(from+window, end)]
+			rand.Shuffle(len(part), func(left, right int) {
+				part[left], part[right] = part[right], part[left]
+			})
+		}
 		start = end
 	}
 

@@ -399,25 +399,74 @@ func TestWaitForPartialChunkStopsWhenOwnershipIsLost(t *testing.T) {
 	}
 }
 
-func TestGetPendingListTieredRandomOrder(t *testing.T) {
+func TestGetPendingListTieredOldestFirst(t *testing.T) {
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	tiers := []struct {
 		priority int64
 		retry    int64
 	}{{10, 0}, {10, 1}, {5, 0}}
 	var chunks []*v1alpha1.Chunk
-	expectedNames := make(map[string]bool)
+	var want []string
 	for tierIndex, tier := range tiers {
 		for index := 0; index < 10; index++ {
+			// Created newest first, so the order comes from the sort, not the input.
 			name := fmt.Sprintf("tier-%d-chunk-%02d", tierIndex, index)
-			chunks = append(chunks, newTestChunk(name, tier.priority, tier.retry))
-			expectedNames[name] = true
+			chunk := newTestChunk(name, tier.priority, tier.retry)
+			chunk.CreationTimestamp = metav1.NewTime(base.Add(time.Duration(10-index) * time.Minute))
+			chunks = append(chunks, chunk)
 		}
 	}
+	for tierIndex := range tiers {
+		for index := 9; index >= 0; index-- {
+			want = append(want, fmt.Sprintf("tier-%d-chunk-%02d", tierIndex, index))
+		}
+	}
+
+	// Same creation time: ties are broken by name.
+	tieB := newTestChunk("tie-b", 1, 0)
+	tieA := newTestChunk("tie-a", 1, 0)
+	tieA.CreationTimestamp = metav1.NewTime(base)
+	tieB.CreationTimestamp = metav1.NewTime(base)
+	// A retried chunk sorts by its completion time, not its creation time.
+	retried := newTestChunk("retried", 1, 0)
+	retried.CreationTimestamp = metav1.NewTime(base.Add(-time.Hour))
+	completed := metav1.NewTime(base.Add(time.Minute))
+	retried.Status.CompletionTime = &completed
+	chunks = append(chunks, tieB, retried, tieA)
+	want = append(want, "tie-a", "tie-b", "retried")
+
 	assigned := newTestChunk("assigned", 10, 0)
 	assigned.Status.HandlerName = "other-runner"
 	running := newTestChunk("running", 10, 0)
 	running.Status.Phase = v1alpha1.ChunkPhaseRunning
 	chunks = append(chunks, assigned, running)
+	runner, _ := newTestRunner(t, 1, chunks, nil)
+
+	defer func(window int) { pendingShuffleWindow = window }(pendingShuffleWindow)
+	pendingShuffleWindow = 1
+	pending, err := runner.getPendingList()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := make([]string, 0, len(pending))
+	for _, chunk := range pending {
+		got = append(got, chunk.Name)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got order\n%v\nwant\n%v", got, want)
+	}
+}
+
+func TestGetPendingListShufflesOnlyWithinWindows(t *testing.T) {
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	defer func(window int) { pendingShuffleWindow = window }(pendingShuffleWindow)
+	pendingShuffleWindow = 5
+	var chunks []*v1alpha1.Chunk
+	for index := 0; index < 20; index++ {
+		chunk := newTestChunk(fmt.Sprintf("chunk-%02d", index), 0, 0)
+		chunk.CreationTimestamp = metav1.NewTime(base.Add(time.Duration(index) * time.Second))
+		chunks = append(chunks, chunk)
+	}
 	runner, _ := newTestRunner(t, 1, chunks, nil)
 	sequences := make(map[string]bool)
 	for attempt := 0; attempt < 20; attempt++ {
@@ -425,29 +474,89 @@ func TestGetPendingListTieredRandomOrder(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(pending) != 30 {
-			t.Fatalf("attempt %d: got %d chunks, want 30", attempt, len(pending))
+		if len(pending) != 20 {
+			t.Fatalf("attempt %d: got %d chunks, want 20", attempt, len(pending))
 		}
-		seen := make(map[string]bool)
-		var firstTier []string
-		for index, chunk := range pending {
-			if !expectedNames[chunk.Name] || seen[chunk.Name] {
-				t.Fatalf("attempt %d: unexpected or duplicate chunk %q", attempt, chunk.Name)
+		var first []string
+		for position, chunk := range pending {
+			var index int
+			if _, err := fmt.Sscanf(chunk.Name, "chunk-%02d", &index); err != nil {
+				t.Fatal(err)
 			}
-			seen[chunk.Name] = true
-			tier := tiers[index/10]
-			if chunk.Spec.Priority != tier.priority || chunk.Status.Retry != tier.retry {
-				t.Fatalf("attempt %d, position %d: got tier (%d,%d), want (%d,%d)",
-					attempt, index, chunk.Spec.Priority, chunk.Status.Retry, tier.priority, tier.retry)
+			if index/5 != position/5 {
+				t.Fatalf("attempt %d: %s at position %d left its window", attempt, chunk.Name, position)
 			}
-			if index < 10 {
-				firstTier = append(firstTier, chunk.Name)
+			if position < 5 {
+				first = append(first, chunk.Name)
 			}
 		}
-		sequences[strings.Join(firstTier, ",")] = true
+		sequences[strings.Join(first, ",")] = true
 	}
 	if len(sequences) < 2 {
-		t.Fatal("first tier order did not vary across 20 calls")
+		t.Fatal("first window order did not vary across 20 calls")
+	}
+}
+
+func TestWaitForPartialChunkBacksOff(t *testing.T) {
+	defer func(interval time.Duration) { partialWaitMaxInterval = interval }(partialWaitMaxInterval)
+	partialWaitMaxInterval = 4 * time.Second
+
+	previous := newTestChunk("A", 0, 0)
+	previous.Status.Phase = v1alpha1.ChunkPhaseRunning
+	chunk := newTestChunk("B", 0, 0)
+	chunk.Status.Phase = v1alpha1.ChunkPhaseRunning
+	chunk.Spec.Sha256PartialPreviousName = previous.Name
+	runner, client := newTestRunner(t, 1, []*v1alpha1.Chunk{previous, chunk}, nil)
+	runner.updateDuration = time.Hour
+	if _, err := client.TaskV1alpha1().Chunks().UpdateStatus(context.Background(), func() *v1alpha1.Chunk {
+		owned := chunk.DeepCopy()
+		owned.Status.HandlerName = runner.handlerName
+		return owned
+	}(), metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	local := chunk.DeepCopy()
+	local.Status.HandlerName = runner.handlerName
+	current := newState(local)
+
+	var mut sync.Mutex
+	polls := 0
+	client.PrependReactor("get", "chunks", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if action.(k8stesting.GetAction).GetName() == previous.Name {
+			mut.Lock()
+			polls++
+			mut.Unlock()
+		}
+		return false, nil, nil
+	})
+
+	file, err := os.CreateTemp(t.TempDir(), "chunk-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	done := make(chan struct{})
+	go func() {
+		runner.waitForPartialChunk(current, ioswmr.NewSWMR(file), nil)
+		close(done)
+	}()
+
+	// Polls at 0s, 1s, 3s, 7s with the backoff, against 8 with a fixed 1s sleep.
+	time.Sleep(7500 * time.Millisecond)
+	mut.Lock()
+	got := polls
+	mut.Unlock()
+	if got < 3 || got > 5 {
+		t.Errorf("got %d polls of the previous chunk in 7.5s, want 3-5", got)
+	}
+
+	if err := client.TaskV1alpha1().Chunks().Delete(context.Background(), previous.Name, metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	case <-time.After(6 * time.Second):
+		t.Fatal("waiter did not exit after the previous chunk was deleted")
 	}
 }
 
