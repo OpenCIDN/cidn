@@ -24,6 +24,7 @@ import (
 	"io"
 	"net/http"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/OpenCIDN/cidn/pkg/apis/task/v1alpha1"
@@ -37,6 +38,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/retry"
 	"k8s.io/client-go/util/workqueue"
@@ -52,6 +54,17 @@ type BlobFromChunkController struct {
 	multipartInformer informers.MultipartInformer
 	workqueue         workqueue.TypedDelayingInterface[string]
 	concurrency       int
+
+	// Reverifying reads a whole object back, so it runs off the workers, which would stall every other blob.
+	verifyMut sync.Mutex
+	verifies  map[types.UID]*sha256Verify
+	verifySem chan struct{}
+}
+
+// sha256Verify is one blob's reverification running in the background.
+type sha256Verify struct {
+	done bool
+	err  error
 }
 
 func NewBlobFromChunkController(
@@ -69,6 +82,8 @@ func NewBlobFromChunkController(
 		client:            client,
 		workqueue:         workqueue.NewTypedDelayingQueue[string](),
 		concurrency:       5,
+		verifies:          map[types.UID]*sha256Verify{},
+		verifySem:         make(chan struct{}, 5),
 	}
 
 	c.blobInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -407,8 +422,11 @@ func (c *BlobFromChunkController) fromOneChunk(ctx context.Context, blob *v1alph
 		blob.Status.RunningChunks = 0
 		blob.Status.SucceededChunks = 1
 		blob.Status.FailedChunks = 0
-		err := c.verifySha256(ctx, blob)
-		if err != nil {
+		done, err := c.verifySha256InBackground(ctx, blob)
+		if !done {
+			blob.Status.Phase = v1alpha1.BlobPhaseRunning
+			blob.Status.Progress = chunk.Status.Progress
+		} else if err != nil {
 			utils.SetBlobTerminalPhase(blob, v1alpha1.BlobPhaseFailed)
 			blob.Status.Conditions = v1alpha1.AppendConditions(blob.Status.Conditions, v1alpha1.Condition{
 				Type:    "Sha256Verification",
@@ -630,6 +648,11 @@ func (c *BlobFromChunkController) fromChunks(ctx context.Context, blob *v1alpha1
 		return nil
 	}
 
+	if c.verifyStarted(blob) {
+		// The commit is done; the cache may not show its record yet.
+		return c.finishSha256(ctx, blob)
+	}
+
 	g, _ := errgroup.WithContext(ctx)
 	for i, dst := range blob.Spec.Destination {
 		uploadID := mp.UploadIDs[i]
@@ -693,7 +716,16 @@ func (c *BlobFromChunkController) fromChunks(ctx context.Context, blob *v1alpha1
 		klog.Errorf("failed to record the commit in multipart %s: %v", blob.Name, err)
 	}
 
-	err = c.verifySha256(ctx, blob)
+	return c.finishSha256(ctx, blob)
+}
+
+// finishSha256 ends a committed multipart blob once its reverification is done.
+func (c *BlobFromChunkController) finishSha256(ctx context.Context, blob *v1alpha1.Blob) error {
+	done, err := c.verifySha256InBackground(ctx, blob)
+	if !done {
+		blob.Status.Phase = v1alpha1.BlobPhaseRunning
+		return nil
+	}
 	if err != nil {
 		utils.SetBlobTerminalPhase(blob, v1alpha1.BlobPhaseFailed)
 		blob.Status.Conditions = v1alpha1.AppendConditions(blob.Status.Conditions, v1alpha1.Condition{
@@ -750,6 +782,63 @@ func mergeUploadEtags(latest, etags []v1alpha1.UploadEtags) ([]v1alpha1.UploadEt
 		}
 	}
 	return latest, changed
+}
+
+// needsSha256Verify tells whether any destination of the blob is read back for its sha256.
+func needsSha256Verify(blob *v1alpha1.Blob) bool {
+	return blob.Spec.ContentSha256 != "" && slices.ContainsFunc(blob.Spec.Destination, func(dst v1alpha1.BlobDestination) bool {
+		return dst.ReverifySha256
+	})
+}
+
+// verifyStarted tells whether the blob's reverification is running or has a result waiting.
+func (c *BlobFromChunkController) verifyStarted(blob *v1alpha1.Blob) bool {
+	c.verifyMut.Lock()
+	defer c.verifyMut.Unlock()
+	_, ok := c.verifies[blob.UID]
+	return ok
+}
+
+// verifySha256InBackground reports the blob's reverification, starting it on the first call.
+// The worker returns at once and the blob is queued again when the result is in.
+func (c *BlobFromChunkController) verifySha256InBackground(ctx context.Context, blob *v1alpha1.Blob) (done bool, err error) {
+	if !needsSha256Verify(blob) {
+		return true, nil
+	}
+
+	c.verifyMut.Lock()
+	defer c.verifyMut.Unlock()
+
+	if v, ok := c.verifies[blob.UID]; ok {
+		if !v.done {
+			return false, nil
+		}
+		delete(c.verifies, blob.UID)
+		return true, v.err
+	}
+
+	v := &sha256Verify{}
+	c.verifies[blob.UID] = v
+	blob = blob.DeepCopy()
+	go func() {
+		select {
+		case c.verifySem <- struct{}{}:
+		case <-ctx.Done():
+			c.verifyMut.Lock()
+			delete(c.verifies, blob.UID)
+			c.verifyMut.Unlock()
+			return
+		}
+		klog.Infof("Verifying sha256 of blob %s", blob.Name)
+		err := c.verifySha256(ctx, blob)
+		<-c.verifySem
+
+		c.verifyMut.Lock()
+		v.done, v.err = true, err
+		c.verifyMut.Unlock()
+		c.workqueue.Add(blob.Name)
+	}()
+	return false, nil
 }
 
 // partSize is the size of the part a succeeded chunk uploaded.
