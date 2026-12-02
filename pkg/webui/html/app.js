@@ -386,6 +386,9 @@ function fillRow(row, e) {
     const prev = row._e;
     row._e = e;
     row.dataset.id = e.id;
+    // Rows are recycled: when this one now shows another entry, its bar jumps to the new
+    // width instead of sliding from the old entry's, which made bars look swapped.
+    row.classList.toggle('fresh', !prev || prev.id !== e.id);
     if (!prev || prev.phase !== e.phase) {
         row.dataset.phase = e.phase;
         r.use.setAttribute('href', '#icon-' + e.phase);
@@ -439,9 +442,9 @@ function fillRow(row, e) {
     const showErr = !!errText;
     r.err.hidden = !showErr;
     r.bar.hidden = showErr || !(e.total > 0 || e.members);
+    let width = '0';
     if (e.members) {
         // Groups show how their members are doing rather than bytes.
-        r.fill.style.width = '0';
         r.bar.style.background = memberBar(e.members);
         r.bar.title = breakdown(e).map(p => p[1]).join(', ');
     } else if (r.bar.style.background) {
@@ -456,8 +459,10 @@ function fillRow(row, e) {
     } else if (e.total > 0 && !e.members) {
         let p = Math.round(pct(e) * 1000) / 10;
         if (p >= 100 && e.progress !== e.total) p = 99.9;
-        r.fill.style.width = p + '%';
+        width = p + '%';
     }
+    // Always set, so that a hidden bar does not keep the width of the entry shown before.
+    if (r.fill.style.width !== width) r.fill.style.width = width;
 
     const parts = [];
     const sp = speeds.get(e.id);
