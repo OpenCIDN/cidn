@@ -25,6 +25,12 @@ const DEFAULT_ORDER = {
 const $ = id => document.getElementById(id);
 // apiURL is relative to the page, so the UI works under any path prefix (e.g. behind a proxy at /cidn/).
 const apiURL = path => 'api/' + path;
+
+// getJSON fetches an API path, failing with the HTTP status instead of a JSON parse error.
+const getJSON = path => fetch(apiURL(path)).then(r => {
+    if (!r.ok) throw new Error(`${r.status} ${r.statusText}`);
+    return r.json();
+});
 const els = {
     list: $('list'), empty: $('empty'), conn: $('conn'), summary: $('summary'), views: $('views'),
     phaseTabs: $('phase-tabs'), kinds: $('kinds'), q: $('q'), tagSelect: $('tag-select'),
@@ -755,7 +761,9 @@ for (const row of els.filters.querySelectorAll('.frow')) {
 
 // ---------- Drawer ----------
 let membersFor = null;
-let membersCache = [];
+let membersCache = null; // members of membersFor; null while loading
+let membersError = null; // why loading them failed
+let membersBox = null;   // the element showing them; replaced on every drawer render
 
 function openDrawer(id, entry) {
     selectedId = id;
@@ -848,7 +856,12 @@ function renderDrawer(force) {
 
 // renderMembers lists a group's members by phase, failed first, with the failure of each.
 function renderMembers(box, name) {
+    membersBox = box;
     const fill = () => {
+        const box = membersBox;
+        // A re-render while loading or after a failure keeps showing that state.
+        if (membersError) { box.replaceChildren(el('p', 'err', String(membersError))); return; }
+        if (!membersCache) { box.replaceChildren(el('p', '', 'Loading…')); return; }
         const byPhase = { Failed: [], Running: [], Pending: [], Succeeded: [] };
         // Parts of another member (chunks of a blob) are not listed, unless there is nothing else.
         const primary = membersCache.filter(m => !m.part);
@@ -879,11 +892,12 @@ function renderMembers(box, name) {
     };
     if (membersFor === name) { fill(); return; }
     membersFor = name;
-    box.replaceChildren(el('p', '', 'Loading…'));
-    fetch(apiURL('groups/' + encodeURIComponent(name)))
-        .then(r => r.json())
+    membersCache = null;
+    membersError = null;
+    fill();
+    getJSON('group?name=' + encodeURIComponent(name))
         .then(list => { if (membersFor === name) { membersCache = list; fill(); } })
-        .catch(err => box.replaceChildren(el('p', 'err', String(err))));
+        .catch(err => { if (membersFor === name) { membersError = err; fill(); } });
 }
 
 // showGroup lists the members of a group in the given phases, in the items view.
@@ -961,13 +975,13 @@ function applySelection() {
         openDrawer(id);
     } else if (id.startsWith('group:')) {
         openDrawer(id, null);
-        fetch(apiURL('groups/' + encodeURIComponent(id.slice(6)))).then(r => r.json()).then(list => {
+        getJSON('group?name=' + encodeURIComponent(id.slice(6))).then(list => {
             if (selectedId === id && list.length) {
                 const done = list.filter(m => m.phase === 'Succeeded').length;
                 selectedEntry = { id, kind: 'group', name: id.slice(6), phase: done === list.length ? 'Succeeded' : 'Running', updated: Date.now(), members: { total: list.length } };
                 renderDrawer(true);
             }
-        });
+        }).catch(err => console.error('group', id, err));
     }
 }
 

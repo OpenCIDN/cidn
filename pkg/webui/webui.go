@@ -69,7 +69,9 @@ func (h *hub) handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle("/", http.FileServer(http.FS(subFS)))
 	mux.HandleFunc("GET /api/events", h.serveEvents)
-	mux.HandleFunc("GET /api/groups/{name}", h.serveGroup)
+	// The group name is a query parameter: names often hold slashes, and a proxy may
+	// decode an escaped slash in the path, which then no longer matches a route.
+	mux.HandleFunc("GET /api/group", h.serveGroup)
 	return mux
 }
 

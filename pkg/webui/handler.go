@@ -186,7 +186,7 @@ func (h *hub) serveEvents(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// serveGroup returns the members of a group as a JSON array.
+// serveGroup returns the members of the group named by the name parameter as a JSON array.
 func (h *hub) serveGroup(w http.ResponseWriter, r *http.Request) {
 	run := h.acquire()
 	defer h.release()
@@ -195,7 +195,7 @@ func (h *hub) serveGroup(w http.ResponseWriter, r *http.Request) {
 	case <-r.Context().Done():
 		return
 	}
-	members := run.store.GroupMembers(r.PathValue("name"))
+	members := run.store.GroupMembers(r.URL.Query().Get("name"))
 	if members == nil {
 		members = []*Entry{}
 	}

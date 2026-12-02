@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -160,7 +161,7 @@ func TestEventsEndToEnd(t *testing.T) {
 	}
 
 	// Group members endpoint.
-	gr, err := http.Get(srv.URL + "/api/groups/g")
+	gr, err := http.Get(srv.URL + "/api/group?name=g")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -244,5 +245,28 @@ func TestTrimBlob(t *testing.T) {
 	obj, _ = trimBlob(testBlob("h", "", "", v1alpha1.BlobPhaseRunning))
 	if b := obj.(*v1alpha1.Blob); b.Status.Total != 0 || blobToEntry(b) != nil {
 		t.Fatalf("hidden blob kept data: %+v", b)
+	}
+}
+
+// Group names hold slashes; the name is a query parameter so that a proxy which
+// decodes an escaped slash in the path cannot break the route.
+func TestGroupNameWithSlashes(t *testing.T) {
+	const name = "docker.io/library/nginx:1.0"
+	client := fake.NewSimpleClientset(testBlob("a", "image-a", name, v1alpha1.BlobPhaseRunning))
+	h := newHub(client, Options{UpdateInterval: 20 * time.Millisecond, IdleTimeout: 0})
+	srv := httptest.NewServer(h.handler())
+	defer srv.Close()
+
+	resp, err := http.Get(srv.URL + "/api/group?name=" + url.QueryEscape(name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var members []Entry
+	if err := json.NewDecoder(resp.Body).Decode(&members); err != nil {
+		t.Fatal(err)
+	}
+	if len(members) != 1 || members[0].ID != "blob:a" {
+		t.Fatalf("members = %+v", members)
 	}
 }
