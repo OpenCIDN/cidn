@@ -24,7 +24,6 @@ import (
 	"github.com/OpenCIDN/cidn/pkg/clientset/versioned"
 	"github.com/OpenCIDN/cidn/pkg/informers/externalversions"
 	informers "github.com/OpenCIDN/cidn/pkg/informers/externalversions/task/v1alpha1"
-	"github.com/OpenCIDN/cidn/pkg/internal/utils"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/cache"
@@ -137,13 +136,19 @@ func (c *ChunkFromBearerController) handler(ctx context.Context, name string) {
 				continue
 			}
 
-			_, err = utils.UpdateResourceStatusWithRetry(ctx, c.client.TaskV1alpha1().Chunks(), chunk, func(chunk *v1alpha1.Chunk) *v1alpha1.Chunk {
-				chunk.Status.HandlerName = ""
-				chunk.Status.Phase = v1alpha1.ChunkPhasePending
-				chunk.Status.Progress = 0
-				chunk.Status.Conditions = nil
-				return chunk
-			})
+			// Update against the version we judged, not a refetched one: on a
+			// conflict another controller may have already requeued the chunk
+			// and a runner acquired it, and resetting that would let it run twice.
+			chunk := chunk.DeepCopy()
+			chunk.Status.HandlerName = ""
+			chunk.Status.Phase = v1alpha1.ChunkPhasePending
+			chunk.Status.Progress = 0
+			chunk.Status.Conditions = nil
+			_, err = c.client.TaskV1alpha1().Chunks().UpdateStatus(ctx, chunk, metav1.UpdateOptions{})
+			if apierrors.IsConflict(err) {
+				retry = true
+				continue
+			}
 			if err != nil && !apierrors.IsNotFound(err) {
 				klog.Errorf("failed to release chunk %s: %v", chunk.Name, err)
 				retry = true
