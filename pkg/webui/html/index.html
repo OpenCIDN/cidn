@@ -122,8 +122,8 @@
             </div>
             <button type="button" id="clear" class="link-btn">Clear<span class="wide"> filters</span></button>
         </div>
-        <!-- Attribute filters and switches -->
-        <div class="frow">
+        <!-- Attribute filters and switches; the groups view has none of them -->
+        <div class="frow only-items">
             <select id="tag-select" class="ctl only-items" aria-label="Add tag filter">
                 <option value="">+ Tag</option>
             </select>
@@ -142,8 +142,8 @@
                 aria-label="Group">
             <datalist id="group-list"></datalist>
             <span class="divider only-items" aria-hidden="true"></span>
-            <button type="button" class="ctl switch" id="errors" aria-pressed="false"
-                title="Only entries that report errors or failed chunks or members">Errors only</button>
+            <button type="button" class="ctl switch only-items" id="errors" aria-pressed="false"
+                title="Only items that report errors or failed chunks">Errors only</button>
             <button type="button" class="ctl switch only-items" id="retried" aria-pressed="false"
                 title="Only items that were retried at least once">Retried</button>
         </div>

@@ -99,9 +99,9 @@ function serverQuery() {
         if (state.codes.length) p.set('code', state.codes.join(','));
         if (state.retried) p.set('retried', '1');
         if (state.group) p.set('group', state.group);
+        if (state.errors) p.set('error', '1');
     }
     if (state.q.trim()) p.set('q', state.q.trim());
-    if (state.errors) p.set('error', '1');
     return p;
 }
 
