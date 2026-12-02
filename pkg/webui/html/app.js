@@ -1,29 +1,36 @@
 'use strict';
 
 // ---------- Constants ----------
-const PHASES = ['Running', 'Pending', 'Failed', 'Succeeded'];
-const PHASE_RANK = { Running: 0, Pending: 1, Failed: 2, Succeeded: 3 };
+const PHASES = ['Running', 'Pending', 'Failed', 'Partial', 'Succeeded'];
+const PHASE_RANK = { Running: 0, Pending: 1, Failed: 2, Partial: 3, Succeeded: 4 };
+// Partial is a phase of groups only: finished, with some members succeeded and some failed.
+const viewPhases = view => view === 'groups' ? PHASES : PHASES.filter(p => p !== 'Partial');
 // Shown when the URL names no phase: what is in progress.
 const DEFAULT_PHASES = ['Running', 'Pending'];
 const defaultPhases = () => new Set(DEFAULT_PHASES);
 const isDefaultPhases = set => set.size === DEFAULT_PHASES.length && DEFAULT_PHASES.every(p => set.has(p));
-const KINDS = ['blob', 'chunk', 'group'];
+// Kinds listed by the items view; groups have a view of their own.
+const KINDS = ['blob', 'chunk'];
+const VIEWS = ['items', 'groups'];
+// Sorts that only make sense in one view.
+const VIEW_SORTS = { items: ['priority', 'retry'], groups: ['members'] };
+const sortAllowed = (sort, view) => !Object.entries(VIEW_SORTS).some(([v, list]) => v !== view && list.includes(sort));
 const OVERSCAN = 8;
 const TAG_COLORS = ['#607D8B', '#795548', '#00897B', '#388E3C', '#1976D2', '#7B1FA2', '#C2185B', '#F57C00'];
 const DEFAULT_ORDER = {
     status: 'asc', name: 'asc', created: 'desc', updated: 'desc', progress: 'desc', size: 'desc', speed: 'desc',
-    duration: 'desc', priority: 'desc', retry: 'desc',
+    duration: 'desc', priority: 'desc', retry: 'desc', members: 'desc',
 };
 
 const $ = id => document.getElementById(id);
 // apiURL is relative to the page, so the UI works under any path prefix (e.g. behind a proxy at /cidn/).
 const apiURL = path => 'api/' + path;
 const els = {
-    list: $('list'), empty: $('empty'), conn: $('conn'), summary: $('summary'),
+    list: $('list'), empty: $('empty'), conn: $('conn'), summary: $('summary'), views: $('views'),
     phaseTabs: $('phase-tabs'), kinds: $('kinds'), q: $('q'), tagSelect: $('tag-select'),
-    handlerSelect: $('handler-select'), sourceSelect: $('source-select'), codeSelect: $('code-select'), retried: $('retried'), partial: $('partial'),
+    handlerSelect: $('handler-select'), sourceSelect: $('source-select'), codeSelect: $('code-select'), retried: $('retried'),
     runners: $('runners'), runnersSummary: $('runners-summary'), runnerRows: $('runner-rows'),
-    group: $('group'), groupList: $('group-list'), collapse: $('collapse'), errors: $('errors'),
+    group: $('group'), groupList: $('group-list'), errors: $('errors'),
     sort: $('sort'), order: $('order'), clear: $('clear'), active: $('active-filters'),
     resultInfo: $('result-info'), filters: $('filters'),
     drawer: $('drawer'), dTitle: $('d-title'), dIcon: $('d-icon'), dBody: $('d-body'), dClose: $('d-close'),
@@ -32,9 +39,10 @@ const ROW_H = parseFloat(getComputedStyle(document.documentElement).getPropertyV
 
 // ---------- Filter state (mirrored in the URL) ----------
 const state = {
-    phases: defaultPhases(), kinds: new Set(), tags: [], handlers: [], sources: [], codes: [], group: '', q: '',
-    errors: false, retried: false, partial: false, collapse: false, sort: 'status', order: 'asc', id: '',
+    view: 'items', phases: defaultPhases(), kinds: new Set(), tags: [], handlers: [], sources: [], codes: [], group: '', q: '',
+    errors: false, retried: false, sort: 'status', order: 'asc', id: '',
 };
+const groupsView = () => state.view === 'groups';
 
 // The state lives in the URL fragment, e.g. #phase=Running&q=nginx&id=blob:x.
 // A bare fragment without '=' (#group:foo, the old anchor format) selects an item.
@@ -51,42 +59,55 @@ function readURL() {
     const list = k => p.getAll(k).flatMap(v => v.split(',')).map(s => s.trim()).filter(Boolean);
     state.phases = new Set(list('phase').filter(v => PHASES.includes(v)));
     if (!state.phases.size) state.phases = defaultPhases();
-    state.kinds = new Set(list('kind').filter(v => KINDS.includes(v)));
+    const kinds = list('kind');
+    state.kinds = new Set(kinds.filter(v => KINDS.includes(v)));
+    state.id = p.get('id') || '';
+    state.group = p.get('group') || '';
+    if (VIEWS.includes(p.get('view'))) {
+        state.view = p.get('view');
+    } else {
+        // Links from before the views: collapsed groups, only groups, or a selected group.
+        const onlyGroups = kinds.length > 0 && kinds.every(k => k === 'group');
+        state.view = p.get('collapse') === '1' || p.get('partial') === '1' || onlyGroups ||
+            (state.id.startsWith('group:') && !state.group) ? 'groups' : 'items';
+    }
+    // The Partial switch from before the Partial phase.
+    if (p.get('partial') === '1') state.phases = new Set(['Partial']);
+    fitPhases();
     state.tags = [...new Set(list('tag'))];
     state.handlers = [...new Set(list('handler'))];
     state.sources = [...new Set(list('source'))];
     state.codes = [...new Set(list('code'))];
     state.retried = p.get('retried') === '1';
-    state.partial = p.get('partial') === '1';
-    state.group = p.get('group') || '';
     state.q = p.get('q') || '';
     state.errors = p.get('error') === '1';
-    state.collapse = p.get('collapse') === '1';
-    state.sort = DEFAULT_ORDER[p.get('sort')] ? p.get('sort') : 'status';
+    state.sort = DEFAULT_ORDER[p.get('sort')] && sortAllowed(p.get('sort'), state.view) ? p.get('sort') : 'status';
     state.order = p.get('order') === 'asc' || p.get('order') === 'desc' ? p.get('order') : DEFAULT_ORDER[state.sort];
-    state.id = p.get('id') || '';
 }
 
 // serverQuery returns the parameters that select entries on the server.
+// Each view sends only the filters it shows; the others are kept for when it comes back.
 function serverQuery() {
     const p = new URLSearchParams();
+    p.set('view', state.view);
     p.set('phase', PHASES.filter(ph => state.phases.has(ph)).join(','));
-    if (state.kinds.size) p.set('kind', [...state.kinds].join(','));
-    for (const t of state.tags) p.append('tag', t);
-    if (state.handlers.length) p.set('handler', state.handlers.join(','));
-    if (state.sources.length) p.set('source', state.sources.join(','));
-    if (state.codes.length) p.set('code', state.codes.join(','));
-    if (state.retried) p.set('retried', '1');
-    if (state.partial) p.set('partial', '1');
-    if (state.group) p.set('group', state.group);
+    if (!groupsView()) {
+        if (state.kinds.size) p.set('kind', [...state.kinds].join(','));
+        for (const t of state.tags) p.append('tag', t);
+        if (state.handlers.length) p.set('handler', state.handlers.join(','));
+        if (state.sources.length) p.set('source', state.sources.join(','));
+        if (state.codes.length) p.set('code', state.codes.join(','));
+        if (state.retried) p.set('retried', '1');
+        if (state.group) p.set('group', state.group);
+        if (state.errors) p.set('error', '1');
+    }
     if (state.q.trim()) p.set('q', state.q.trim());
-    if (state.errors) p.set('error', '1');
-    if (state.collapse) p.set('collapse', '1');
     return p;
 }
 
 function writeURL() {
     const p = serverQuery();
+    if (!groupsView()) p.delete('view');
     if (isDefaultPhases(state.phases)) p.delete('phase');
     if (state.sort !== 'status') p.set('sort', state.sort);
     if (state.order !== DEFAULT_ORDER[state.sort]) p.set('order', state.order);
@@ -143,6 +164,7 @@ function sortKey(e) {
         case 'size': return e.total;
         case 'duration': return duration(e);
         case 'retry': return e.retry;
+        case 'members': return e.members ? e.members.total : 0;
         default: return 0; // name, created and priority do not change
     }
 }
@@ -186,6 +208,7 @@ const sortKeys = {
     duration,
     priority: e => e.priority || 0,
     retry: e => e.retry || 0,
+    members: e => (e.members && e.members.total) || 0,
 };
 
 function sortOrder() {
@@ -238,7 +261,7 @@ function fmtSpan(s) {
     return out.join(' ');
 }
 
-const finished = e => e.phase === 'Succeeded' || e.phase === 'Failed';
+const finished = e => e.phase === 'Succeeded' || e.phase === 'Failed' || e.phase === 'Partial';
 // removalIn returns the seconds until a finished item is removed, or null if it is not scheduled.
 function removalIn(e) {
     if (!e.ttl || !finished(e) || e.kind === 'group') return null;
@@ -302,7 +325,7 @@ function breakdown(e) {
 
 // partial reports a finished group where some members succeeded and some failed.
 // A running group shows its failures in the bar and the counts instead.
-const partial = e => !!(e.phase === 'Failed' && e.members && e.members.failed && e.members.succeeded);
+const partial = e => !!(e.phase === 'Partial' && e.members);
 
 // memberBar paints a group's bar in segments: succeeded, failed, running, pending.
 function memberBar(m) {
@@ -535,6 +558,10 @@ function renderFacets() {
         b.querySelector('.count').textContent = (counts[ph] || 0).toLocaleString();
     }
     const kinds = facets.global.kinds || {};
+    const viewCounts = { items: (kinds.blob || 0) + (kinds.chunk || 0), groups: kinds.group || 0 };
+    for (const b of els.views.querySelectorAll('button')) {
+        b.querySelector('.count').textContent = viewCounts[b.dataset.view].toLocaleString();
+    }
     for (const b of els.kinds.querySelectorAll('button')) {
         b.querySelector('.count').textContent = (kinds[b.dataset.kind] || 0).toLocaleString();
     }
@@ -600,7 +627,7 @@ function renderResultInfo() {
         els.resultInfo.textContent = 'Loading…';
         return;
     }
-    let text = `${shown.toLocaleString()} matching items, as currently stored in the cluster`;
+    let text = `${shown.toLocaleString()} matching ${groupsView() ? 'groups' : 'items'}, as currently stored in the cluster`;
     if (oldestCreated) text += ` (oldest created ${fmtSpan(Date.now() / 1000 - oldestCreated)} ago)`;
     let title = 'The list only holds Blobs and Chunks that still exist; removed ones are gone from it.';
     if (facets) {
@@ -612,7 +639,18 @@ function renderResultInfo() {
     els.resultInfo.title = title;
 }
 
+const SEARCH_HINT = {
+    items: 'Search name, group, tag, source, handler, error   ( -word excludes, / to focus )',
+    groups: 'Search group name   ( -word excludes, / to focus )',
+};
+
 function renderFilterBar() {
+    document.body.dataset.view = state.view;
+    for (const b of els.views.querySelectorAll('button')) {
+        b.setAttribute('aria-selected', b.dataset.view === state.view);
+    }
+    els.q.placeholder = SEARCH_HINT[state.view];
+    for (const o of els.sort.options) o.disabled = !sortAllowed(o.value, state.view);
     for (const b of els.phaseTabs.querySelectorAll('button')) {
         const ph = b.dataset.phase;
         b.classList.toggle('on', state.phases.has(ph));
@@ -626,12 +664,6 @@ function renderFilterBar() {
     if (document.activeElement !== els.group) els.group.value = state.group;
     els.errors.setAttribute('aria-pressed', state.errors);
     els.retried.setAttribute('aria-pressed', state.retried);
-    els.partial.setAttribute('aria-pressed', state.partial);
-    els.collapse.setAttribute('aria-pressed', state.collapse && !state.group);
-    els.collapse.disabled = !!state.group;
-    els.collapse.title = state.group
-        ? 'Not available while a group is selected: its members are shown'
-        : 'Show group aggregates instead of their members';
     els.sort.value = state.sort;
     els.order.textContent = state.order === 'asc' ? '↑' : '↓';
 
@@ -645,19 +677,24 @@ function renderFilterBar() {
         p.appendChild(x);
         return p;
     };
-    const pills = [
+    const pills = groupsView() ? [] : [
         ...state.tags.map(t => pill(t, tagColor(t), () => { state.tags = state.tags.filter(v => v !== t); })),
         ...state.handlers.map(h => pill('handler: ' + h, '#5D4037', () => { state.handlers = state.handlers.filter(v => v !== h); })),
         ...state.sources.map(h => pill('source: ' + h, '#00695C', () => { state.sources = state.sources.filter(v => v !== h); })),
         ...state.codes.map(c => pill('HTTP ' + c, '#B71C1C', () => { state.codes = state.codes.filter(v => v !== c); })),
     ];
-    if (state.group) {
-        const p = el('span', 'pill', 'group: ' + state.group);
+    if (state.group && !groupsView()) {
+        const p = el('span', 'pill', 'group: ');
         p.style.backgroundColor = '#546E7A';
+        const open = el('a', 'pill-link', state.group);
+        open.href = '#';
+        open.title = 'Open the group in the Groups view';
+        open.onclick = ev => { ev.preventDefault(); openGroup(state.group); };
         const x = el('button', '', '×');
         x.type = 'button';
+        x.title = 'Remove filter';
         x.onclick = () => { state.group = ''; filtersChanged(); };
-        p.appendChild(x);
+        p.append(open, x);
         pills.push(p);
     }
     els.active.replaceChildren(...pills);
@@ -753,8 +790,15 @@ function renderDrawer(force) {
     if (e.group) {
         const a = el('a', 'link-btn', e.group);
         a.href = '#';
-        a.onclick = ev => { ev.preventDefault(); setGroup(e.group); };
-        row('Group', a);
+        a.title = 'Open the group in the Groups view';
+        a.onclick = ev => { ev.preventDefault(); openGroup(e.group); };
+        const members = el('a', 'link-btn', 'list members');
+        members.href = '#';
+        members.title = 'List the members of the group in the Items view';
+        members.onclick = ev => { ev.preventDefault(); setGroup(e.group); };
+        const box = el('span');
+        box.append(a, ' · ', members);
+        row('Group', box);
     }
     if (e.tags && e.tags.length) row('Tags', e.tags.join(', '));
     if (e.total) row('Size', fmtBytes(e.total));
@@ -788,8 +832,8 @@ function renderDrawer(force) {
             b.onclick = () => showGroup(e.name, phases);
             return b;
         };
-        if (e.members && e.members.failed) actions.append(btn(`Failed members (${e.members.failed})`, ['Failed']));
-        actions.append(btn('All members in list', PHASES));
+        if (e.members && e.members.failed) actions.append(btn(`List failed members (${e.members.failed})`, ['Failed']));
+        actions.append(btn('List all members in Items', viewPhases('items')));
         const box = el('div', 'members');
         nodes.push(el('h3', '', 'Members'), bar, actions, box);
         renderMembers(box, e.name);
@@ -837,14 +881,47 @@ function renderMembers(box, name) {
         .catch(err => box.replaceChildren(el('p', 'err', String(err))));
 }
 
-// showGroup lists the members of a group in the given phases.
+// showGroup lists the members of a group in the given phases, in the items view.
 function showGroup(name, phases) {
+    state.view = 'items';
     state.group = name;
     state.phases = new Set(phases);
     state.kinds = new Set();
-    state.collapse = false;
     filtersChanged();
     window.scrollTo({ top: 0 });
+}
+
+// openGroup switches to the groups view and selects a group there.
+function openGroup(name) {
+    setView('groups', false);
+    state.phases = new Set(PHASES);
+    state.q = '';
+    state.id = 'group:' + name;
+    appliedId = null;
+    filtersChanged();
+}
+
+// fitPhases drops the phases the view has no tab for, falling back to the default.
+function fitPhases() {
+    const allowed = viewPhases(state.view);
+    for (const ph of [...state.phases]) if (!allowed.includes(ph)) state.phases.delete(ph);
+    if (!state.phases.size) state.phases = defaultPhases();
+}
+
+// setView switches between the items and the groups view.
+function setView(view, reconnect = true) {
+    if (view === state.view) return;
+    state.view = view;
+    fitPhases();
+    if (!sortAllowed(state.sort, view)) {
+        state.sort = 'status';
+        state.order = DEFAULT_ORDER.status;
+    }
+    if (!els.drawer.hidden) closeDrawer();
+    if (reconnect) {
+        filtersChanged();
+        window.scrollTo({ top: 0 });
+    }
 }
 
 function selectItem(id, fallback) {
@@ -1006,6 +1083,7 @@ function filtersChanged(delay = 0) {
 }
 
 function setGroup(name) {
+    setView('items', false);
     state.group = name;
     filtersChanged();
     window.scrollTo({ top: 0 });
@@ -1024,6 +1102,11 @@ els.phaseTabs.addEventListener('click', ev => {
     }
     if (!state.phases.size) state.phases = defaultPhases();
     filtersChanged();
+});
+
+els.views.addEventListener('click', ev => {
+    const b = ev.target.closest('button');
+    if (b) setView(b.dataset.view);
 });
 
 els.kinds.addEventListener('click', ev => {
@@ -1046,13 +1129,6 @@ for (const [select, key] of [[els.tagSelect, 'tags'], [els.handlerSelect, 'handl
     });
 }
 els.retried.addEventListener('click', () => { state.retried = !state.retried; filtersChanged(); });
-els.partial.addEventListener('click', () => {
-    state.partial = !state.partial;
-    // Partial groups are finished ones, which are Failed: make sure that phase is shown.
-    if (state.partial && !state.phases.has('Failed')) state.phases.add('Failed');
-    filtersChanged();
-});
-els.collapse.addEventListener('click', () => { state.collapse = !state.collapse; filtersChanged(); });
 els.errors.addEventListener('click', () => { state.errors = !state.errors; filtersChanged(); });
 els.sort.addEventListener('change', () => {
     state.sort = els.sort.value;
@@ -1068,7 +1144,7 @@ els.order.addEventListener('click', () => {
 els.clear.addEventListener('click', () => {
     Object.assign(state, {
         phases: defaultPhases(), kinds: new Set(), tags: [], handlers: [], sources: [], codes: [], group: '', q: '',
-        errors: false, retried: false, partial: false, collapse: false,
+        errors: false, retried: false,
     });
     filtersChanged();
 });

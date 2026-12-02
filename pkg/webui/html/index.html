@@ -15,7 +15,7 @@
     <link rel="stylesheet" href="app.css">
 </head>
 
-<body>
+<body data-view="items">
     <svg style="display:none;" aria-hidden="true">
         <symbol id="icon-idle" viewBox="0 0 24 24">
             <circle cx="12" cy="12" r="10" stroke="var(--text-2)" stroke-width="2" fill="none" />
@@ -35,6 +35,10 @@
             <line x1="9" y1="9" x2="15" y2="15" stroke="var(--c-failed)" stroke-width="2" />
             <line x1="15" y1="9" x2="9" y2="15" stroke="var(--c-failed)" stroke-width="2" />
         </symbol>
+        <symbol id="icon-Partial" viewBox="0 0 24 24">
+            <circle cx="12" cy="12" r="10" stroke="var(--c-partial)" stroke-width="2" fill="none" />
+            <path d="M12 6a6 6 0 0 1 0 12z" fill="var(--c-partial)" />
+        </symbol>
         <symbol id="icon-Succeeded" viewBox="0 0 24 24">
             <circle cx="12" cy="12" r="10" stroke="var(--c-succeeded)" stroke-width="2" fill="none" />
             <polyline points="9 12 12 15 16 10" stroke="var(--c-succeeded)" stroke-width="2" fill="none"
@@ -44,6 +48,10 @@
 
     <header class="topbar">
         <div class="brand">CIDN</div>
+        <nav class="views" id="views" role="tablist" aria-label="View">
+            <button type="button" role="tab" data-view="items" title="Blobs and Chunks">Items <span class="count"></span></button>
+            <button type="button" role="tab" data-view="groups" title="Groups, each aggregating its members">Groups <span class="count"></span></button>
+        </nav>
         <div class="summary" id="summary"></div>
         <details class="runners" id="runners">
             <summary id="runners-summary" title="Throughput of every runner, across all items">Runners</summary>
@@ -78,14 +86,17 @@
                 <button type="button" data-phase="Failed"><svg class="ico">
                         <use href="#icon-Failed"></use>
                     </svg>Failed <span class="count"></span></button>
+                <button type="button" data-phase="Partial" class="only-groups"
+                    title="Finished groups where some members succeeded and some failed"><svg class="ico">
+                        <use href="#icon-Partial"></use>
+                    </svg>Partial <span class="count"></span></button>
                 <button type="button" data-phase="Succeeded"><svg class="ico">
                         <use href="#icon-Succeeded"></use>
                     </svg>Succeeded <span class="count"></span></button>
             </div>
-            <div class="seg" id="kinds" role="group" aria-label="Kind" title="Show only these kinds; none selected shows all">
+            <div class="seg only-items" id="kinds" role="group" aria-label="Kind" title="Show only these kinds; none selected shows all">
                 <button type="button" data-kind="blob">Blob <span class="count"></span></button>
                 <button type="button" data-kind="chunk">Chunk <span class="count"></span></button>
-                <button type="button" data-kind="group">Group <span class="count"></span></button>
             </div>
         </div>
         <!-- Text search and ordering -->
@@ -103,41 +114,38 @@
                     <option value="size">Size</option>
                     <option value="speed">Speed</option>
                     <option value="duration">Duration</option>
-                    <option value="priority">Priority</option>
-                    <option value="retry">Retries</option>
+                    <option value="priority" class="only-items">Priority</option>
+                    <option value="retry" class="only-items">Retries</option>
+                    <option value="members" class="only-groups">Members</option>
                 </select>
                 <button type="button" id="order" class="ctl square" title="Toggle sort order">↑</button>
             </div>
             <button type="button" id="clear" class="link-btn">Clear<span class="wide"> filters</span></button>
         </div>
-        <!-- Attribute filters and switches -->
-        <div class="frow">
-            <select id="tag-select" class="ctl" aria-label="Add tag filter">
+        <!-- Attribute filters and switches; the groups view has none of them -->
+        <div class="frow only-items">
+            <select id="tag-select" class="ctl only-items" aria-label="Add tag filter">
                 <option value="">+ Tag</option>
             </select>
-            <select id="handler-select" class="ctl" aria-label="Add handler filter"
+            <select id="handler-select" class="ctl only-items" aria-label="Add handler filter"
                 title="Controller or runner working on the item">
                 <option value="">+ Handler</option>
             </select>
-            <select id="source-select" class="ctl" aria-label="Add source filter" title="Host the data is fetched from">
+            <select id="source-select" class="ctl only-items" aria-label="Add source filter" title="Host the data is fetched from">
                 <option value="">+ Source</option>
             </select>
-            <select id="code-select" class="ctl" aria-label="Add status code filter"
+            <select id="code-select" class="ctl only-items" aria-label="Add status code filter"
                 title="HTTP error status returned by the source">
                 <option value="">+ Status code</option>
             </select>
-            <input id="group" class="ctl group-input" list="group-list" autocomplete="off" placeholder="Group"
+            <input id="group" class="ctl group-input only-items" list="group-list" autocomplete="off" placeholder="Group"
                 aria-label="Group">
             <datalist id="group-list"></datalist>
-            <span class="divider" aria-hidden="true"></span>
-            <button type="button" class="ctl switch" id="errors" aria-pressed="false"
+            <span class="divider only-items" aria-hidden="true"></span>
+            <button type="button" class="ctl switch only-items" id="errors" aria-pressed="false"
                 title="Only items that report errors or failed chunks">Errors only</button>
-            <button type="button" class="ctl switch" id="retried" aria-pressed="false"
+            <button type="button" class="ctl switch only-items" id="retried" aria-pressed="false"
                 title="Only items that were retried at least once">Retried</button>
-            <button type="button" class="ctl switch" id="partial" aria-pressed="false"
-                title="Finished groups where some members succeeded and some failed">Partial</button>
-            <button type="button" class="ctl switch" id="collapse" aria-pressed="false"
-                title="Show group aggregates instead of their members">Collapse groups</button>
         </div>
         <div class="frow active" id="active-filters"></div>
         <div class="result-info" id="result-info"></div>
@@ -145,7 +153,7 @@
 
     <main>
         <div id="list" class="list" role="list"></div>
-        <div id="empty" class="empty" hidden>No items match the current filters.</div>
+        <div id="empty" class="empty" hidden>Nothing matches the current filters.</div>
     </main>
 
     <aside id="drawer" class="drawer" hidden>

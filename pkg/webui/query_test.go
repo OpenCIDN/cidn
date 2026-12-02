@@ -29,7 +29,7 @@ func TestFilterMatch(t *testing.T) {
 	blob := mk(Entry{ID: "blob:a", Kind: KindBlob, Name: "docker.io/library/nginx:latest", Group: "nginx", Tags: []string{"amd64", "prod"}, Phase: PhaseRunning})
 	failed := mk(Entry{ID: "chunk:b", Kind: KindChunk, Name: "Part 1 of x", Phase: PhaseFailed, Errors: []string{"Timeout: dial tcp i/o timeout"}})
 	group := mk(Entry{ID: "group:nginx", Kind: KindGroup, Name: "nginx", Phase: PhaseRunning, Members: &MemberStats{Total: 2, Failed: 1}})
-	partialGroup := mk(Entry{ID: "group:p", Kind: KindGroup, Name: "p", Phase: PhaseFailed, Members: &MemberStats{Total: 8, Succeeded: 7, Failed: 1}})
+	partialGroup := mk(Entry{ID: "group:p", Kind: KindGroup, Name: "p", Phase: PhasePartial, Members: &MemberStats{Total: 8, Succeeded: 7, Failed: 1}})
 	unknown := mk(Entry{ID: "blob:u", Kind: KindBlob, Name: "u", Phase: "Unknown"})
 	held := mk(Entry{ID: "chunk:h", Kind: KindChunk, Name: "h", Phase: PhaseRunning, Handler: "runner-1", Sources: []string{"ghcr.io", "quay.io"}, Retry: 2, StatusCode: 503})
 
@@ -50,10 +50,19 @@ func TestFilterMatch(t *testing.T) {
 		{"group=nginx", blob, true},
 		{"group=nginx", group, true},
 		{"group=nginx", failed, false},
-		{"collapse=1", blob, false},
-		{"collapse=1", group, true},
-		{"collapse=1", failed, true},
-		{"collapse=1&group=nginx", blob, true},
+		{"view=groups", blob, false},
+		{"view=groups", group, true},
+		{"view=groups&kind=blob", group, true},
+		{"view=groups&kind=blob", blob, false},
+		{"view=items", blob, true},
+		{"view=items", failed, true},
+		{"view=items", group, false},
+		{"view=items&kind=group", group, false},
+		{"view=items&kind=group", blob, true},
+		{"view=items&kind=chunk", blob, false},
+		{"view=items&kind=chunk", failed, true},
+		{"view=items&group=nginx", blob, true},
+		{"view=items&group=nginx", group, false},
 		{"q=NGINX", blob, true},
 		{"q=nginx+latest", blob, true},
 		{"q=nginx+-latest", blob, false},
@@ -77,12 +86,13 @@ func TestFilterMatch(t *testing.T) {
 		{"code=404,503", held, true},
 		{"code=404", held, false},
 		{"code=503", blob, false},
-		{"partial=1", partialGroup, true},
-		{"partial=1&phase=Failed", partialGroup, true},
-		{"partial=1&phase=Running", partialGroup, false},
-		{"partial=1", group, false}, // still running, and no member succeeded
-		{"partial=1", mk(Entry{ID: "group:r", Kind: KindGroup, Name: "r", Phase: PhaseRunning, Members: &MemberStats{Total: 3, Succeeded: 1, Failed: 1, Running: 1}}), false},
-		{"partial=1", blob, false},
+		{"phase=Partial", partialGroup, true},
+		{"phase=Failed", partialGroup, false},
+		{"phase=Partial", group, false},
+		{"phase=Partial", blob, false},
+		{"partial=1", partialGroup, true}, // links from before the Partial phase
+		{"partial=1&phase=Running", partialGroup, true},
+		{"partial=1", group, false},
 	}
 	for _, tt := range tests {
 		q, err := url.ParseQuery(tt.query)
