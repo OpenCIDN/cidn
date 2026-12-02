@@ -692,6 +692,11 @@ main {
     transition: width 0.4s linear;
 }
 
+/* A recycled row showing another entry: no slide from the previous entry's width. */
+.item.fresh .fill {
+    transition: none;
+}
+
 .item[data-phase="Succeeded"] .fill {
     background: var(--c-succeeded);
 }
