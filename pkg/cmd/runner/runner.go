@@ -40,14 +40,12 @@ type flagpole struct {
 	UpdateDuration        time.Duration
 	HandlerName           string
 	Concurrency           int
-	LightConcurrency      int
 }
 
 func NewRunnerCommand(ctx context.Context) *cobra.Command {
 	flags := &flagpole{
-		UpdateDuration:   1 * time.Second,
-		Concurrency:      3,
-		LightConcurrency: 8,
+		UpdateDuration: 1 * time.Second,
+		Concurrency:    3,
 	}
 	cmd := &cobra.Command{
 		Use:   "runner",
@@ -81,7 +79,7 @@ func NewRunnerCommand(ctx context.Context) *cobra.Command {
 			ident := "runner-" + flags.HandlerName
 			klog.Infof("Starting runner with identity: %s for duration: %v", ident, flags.Duration)
 
-			runner := runner.NewRunner(ident, clientset, flags.UpdateDuration, flags.Concurrency, flags.LightConcurrency)
+			runner := runner.NewRunner(ident, clientset, flags.UpdateDuration, flags.Concurrency)
 
 			err = runner.Start(ctx)
 			if err != nil {
@@ -107,6 +105,5 @@ func NewRunnerCommand(ctx context.Context) *cobra.Command {
 	cmd.Flags().DurationVar(&flags.UpdateDuration, "update-duration", flags.UpdateDuration, "Duration between updating chunk statuses")
 	cmd.Flags().StringVar(&flags.HandlerName, "handler-name", flags.HandlerName, "Name of the chunk handler to use")
 	cmd.Flags().IntVar(&flags.Concurrency, "concurrency", flags.Concurrency, "Number of concurrent chunk processors")
-	cmd.Flags().IntVar(&flags.LightConcurrency, "light-concurrency", flags.LightConcurrency, "Number of concurrent chunks without a destination, such as bearer tokens and HEAD probes, run apart from --concurrency; 0 runs them within --concurrency")
 	return cmd
 }

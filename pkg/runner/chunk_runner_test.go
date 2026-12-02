@@ -39,11 +39,6 @@ import (
 
 func newTestRunner(t *testing.T, concurrency int, chunks []*v1alpha1.Chunk, bearers []*v1alpha1.Bearer) (*ChunkRunner, *fake.Clientset) {
 	t.Helper()
-	return newTestRunnerWithLight(t, concurrency, 0, chunks, bearers)
-}
-
-func newTestRunnerWithLight(t *testing.T, concurrency, lightConcurrency int, chunks []*v1alpha1.Chunk, bearers []*v1alpha1.Bearer) (*ChunkRunner, *fake.Clientset) {
-	t.Helper()
 	objects := make([]runtime.Object, 0, len(chunks)+len(bearers))
 	for _, chunk := range chunks {
 		objects = append(objects, chunk)
@@ -53,7 +48,7 @@ func newTestRunnerWithLight(t *testing.T, concurrency, lightConcurrency int, chu
 	}
 	client := fake.NewSimpleClientset(objects...)
 	factory := externalversions.NewSharedInformerFactory(client, 0)
-	runner := NewChunkRunner("runner-test", client, factory, time.Second, concurrency, lightConcurrency)
+	runner := NewChunkRunner("runner-test", client, factory, time.Second, concurrency)
 	for _, chunk := range chunks {
 		if err := runner.chunkInformer.Informer().GetIndexer().Add(chunk); err != nil {
 			t.Fatal(err)
@@ -863,85 +858,4 @@ func TestHandlePendingSlotReleaseSignalsWorker(t *testing.T) {
 		}
 	}
 	expectCallbacks(t, names, 1)
-}
-
-func newTestDataChunk(name string) *v1alpha1.Chunk {
-	chunk := newTestChunk(name, 0, 0)
-	chunk.Spec.Destination = []v1alpha1.ChunkHTTP{{Request: v1alpha1.ChunkHTTPRequest{Method: "PUT", URL: "http://dest/" + name}}}
-	return chunk
-}
-
-func TestHandlePendingRunsLightChunksWhileDataSlotsAreFull(t *testing.T) {
-	data := newTestDataChunk("data")
-	token := newTestChunk("bearer:token", 0, 0)
-	head := newTestChunk("blob:head:b", 0, 0)
-	chunks := []*v1alpha1.Chunk{data, token, head}
-	runner, client := newTestRunnerWithLight(t, 1, 1, chunks, nil)
-	// Every data slot is taken by a long transfer.
-	runner.concurrencySem <- struct{}{}
-	updates := trackStatusUpdates(client, "chunks", nil)
-	callback, names := heldCallbacks(t)
-
-	if runner.slotsFull() {
-		t.Fatal("slotsFull with a free light slot")
-	}
-	stats, err := runner.handlePending(context.Background(), chunks, callback)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if stats.acquired != 1 || stats.free != 1 {
-		t.Errorf("got stats %+v, want acquired=1 free=1", stats)
-	}
-	got := updates.snapshot()
-	if len(got) != 1 || got[0] == data.Name {
-		t.Errorf("acquired %v, want one chunk without a destination", got)
-	}
-	if len(runner.concurrencySem) != 1 || len(runner.lightSem) != 1 {
-		t.Errorf("got data slots %d, light slots %d, want 1 and 1", len(runner.concurrencySem), len(runner.lightSem))
-	}
-	if !runner.slotsFull() {
-		t.Error("slotsFull is false with both kinds of slot taken")
-	}
-	expectCallbacks(t, names, 1)
-}
-
-func TestHandlePendingKeepsLightChunksOutOfDataSlots(t *testing.T) {
-	chunks := []*v1alpha1.Chunk{newTestChunk("light-0", 0, 0), newTestChunk("light-1", 0, 0), newTestDataChunk("data-0"), newTestDataChunk("data-1")}
-	runner, _ := newTestRunnerWithLight(t, 1, 1, chunks, nil)
-	release := make(chan struct{})
-	acquired := make(chan string, 4)
-	stats, err := runner.handlePending(context.Background(), chunks, func(chunk *v1alpha1.Chunk) {
-		acquired <- chunk.Name
-		<-release
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if stats.acquired != 2 {
-		t.Errorf("got stats %+v, want acquired=2", stats)
-	}
-	var light, data int
-	for index := 0; index < 2; index++ {
-		select {
-		case name := <-acquired:
-			if strings.HasPrefix(name, "light") {
-				light++
-			} else {
-				data++
-			}
-		case <-time.After(2 * time.Second):
-			t.Fatal("callbacks did not run")
-		}
-	}
-	if light != 1 || data != 1 {
-		t.Errorf("acquired %d light and %d data chunks, want one of each", light, data)
-	}
-	close(release)
-	deadline := time.Now().Add(2 * time.Second)
-	for len(runner.concurrencySem) != 0 || len(runner.lightSem) != 0 {
-		if time.Now().After(deadline) {
-			t.Fatalf("slots not released: data=%d light=%d", len(runner.concurrencySem), len(runner.lightSem))
-		}
-		time.Sleep(time.Millisecond)
-	}
 }
