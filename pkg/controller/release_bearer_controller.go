@@ -215,9 +215,10 @@ func (c *ReleaseBearerController) handler(ctx context.Context, name string) {
 				return
 			}
 
-			if c.bearerInUse(name) {
-				// Chunks still need this bearer: fetch a new token rather than delete it, so
-				// they never go out without one and fail with 401.
+			active, waiting := c.bearerUsage(name)
+			if active {
+				// A transfer using this bearer is under way and its next chunks will need a
+				// token: fetch a new one before this one lapses.
 				_, err = utils.UpdateResourceStatusWithRetry(ctx, c.client.TaskV1alpha1().Bearers(), bearer, func(latest *v1alpha1.Bearer) *v1alpha1.Bearer {
 					if latest.Status.Phase != v1alpha1.BearerPhaseSucceeded ||
 						latest.Status.TokenInfo == nil ||
@@ -233,6 +234,12 @@ func (c *ReleaseBearerController) handler(ctx context.Context, name string) {
 				} else if err == nil {
 					klog.Infof("Refreshing bearer %s, its token expires at %s", name, expirationTime.Format(time.RFC3339))
 				}
+				c.workqueue.AddAfter(name, 30*time.Second)
+				return
+			}
+			if waiting {
+				// Chunks still queued for this bearer: keep it, even expired, so they never go
+				// out without a token. The runner refreshes it once one of them is picked.
 				c.workqueue.AddAfter(name, 30*time.Second)
 				return
 			}
@@ -270,25 +277,28 @@ func (c *ReleaseBearerController) handler(ctx context.Context, name string) {
 	}
 }
 
-// bearerInUse reports whether a chunk that may still run uses the bearer.
-func (c *ReleaseBearerController) bearerInUse(name string) bool {
+// bearerUsage reports whether a chunk using the bearer is running (active), or only
+// waits to run: pending, or failed and retryable (waiting).
+func (c *ReleaseBearerController) bearerUsage(name string) (active, waiting bool) {
 	chunks, err := c.chunkInformer.Lister().List(labels.Everything())
 	if err != nil {
 		// Keeping a bearer a little longer is harmless; deleting one in use is not.
-		return true
+		return false, true
 	}
 	for _, chunk := range chunks {
 		if chunk.Spec.BearerName != name {
 			continue
 		}
 		switch chunk.Status.Phase {
-		case v1alpha1.ChunkPhasePending, v1alpha1.ChunkPhaseRunning, v1alpha1.ChunkPhaseUnknown:
-			return true
+		case v1alpha1.ChunkPhaseRunning, v1alpha1.ChunkPhaseUnknown:
+			return true, true
+		case v1alpha1.ChunkPhasePending:
+			waiting = true
 		case v1alpha1.ChunkPhaseFailed:
 			if chunk.Status.Retryable {
-				return true
+				waiting = true
 			}
 		}
 	}
-	return false
+	return false, waiting
 }

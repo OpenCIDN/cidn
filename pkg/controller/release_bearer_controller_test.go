@@ -61,19 +61,20 @@ func runReleaseBearer(t *testing.T, bearer *v1alpha1.Bearer, objects ...runtime.
 	return client
 }
 
-func TestReleaseBearerRefreshesAnExpiringBearerInUse(t *testing.T) {
+func TestReleaseBearerRefreshesAnExpiringBearerOfARunningTransfer(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		age   time.Duration
-		chunk *v1alpha1.Chunk
+		phase v1alpha1.ChunkPhase
 	}{
-		{"pending chunk, 3/4 of the lifetime", 240 * time.Second, newTestBearerChunk("c", "b", v1alpha1.ChunkPhasePending, false)},
-		{"running chunk, expired", 400 * time.Second, newTestBearerChunk("c", "b", v1alpha1.ChunkPhaseRunning, false)},
-		{"retryable failed chunk, expired", 400 * time.Second, newTestBearerChunk("c", "b", v1alpha1.ChunkPhaseFailed, true)},
+		{"running chunk, 3/4 of the lifetime", 240 * time.Second, v1alpha1.ChunkPhaseRunning},
+		{"unknown chunk, expired", 400 * time.Second, v1alpha1.ChunkPhaseUnknown},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			bearer := newTestSucceededBearer("b", tc.age, 300)
-			client := runReleaseBearer(t, bearer, tc.chunk)
+			client := runReleaseBearer(t, bearer,
+				newTestBearerChunk("running", "b", tc.phase, false),
+				newTestBearerChunk("queued", "b", v1alpha1.ChunkPhasePending, false))
 			got, err := client.TaskV1alpha1().Bearers().Get(context.Background(), "b", metav1.GetOptions{})
 			if err != nil {
 				t.Fatalf("bearer in use was deleted: %v", err)
@@ -83,6 +84,29 @@ func TestReleaseBearerRefreshesAnExpiringBearerInUse(t *testing.T) {
 			}
 			if got.Status.TokenInfo == nil || got.Status.TokenInfo.Token != "token" {
 				t.Errorf("refresh dropped the current token: %+v", got.Status.TokenInfo)
+			}
+		})
+	}
+}
+
+func TestReleaseBearerKeepsWithoutRefreshingABearerOfQueuedChunks(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		age   time.Duration
+		chunk *v1alpha1.Chunk
+	}{
+		{"pending chunk, 3/4 of the lifetime", 240 * time.Second, newTestBearerChunk("c", "b", v1alpha1.ChunkPhasePending, false)},
+		{"pending chunk, expired", 400 * time.Second, newTestBearerChunk("c", "b", v1alpha1.ChunkPhasePending, false)},
+		{"retryable failed chunk, expired", 400 * time.Second, newTestBearerChunk("c", "b", v1alpha1.ChunkPhaseFailed, true)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := runReleaseBearer(t, newTestSucceededBearer("b", tc.age, 300), tc.chunk)
+			got, err := client.TaskV1alpha1().Bearers().Get(context.Background(), "b", metav1.GetOptions{})
+			if err != nil {
+				t.Fatalf("bearer of queued chunks was deleted: %v", err)
+			}
+			if got.Status.Phase != v1alpha1.BearerPhaseSucceeded {
+				t.Errorf("got phase %q, want Succeeded: queued chunks alone must not refresh it", got.Status.Phase)
 			}
 		})
 	}
