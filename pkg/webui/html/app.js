@@ -329,10 +329,6 @@ function breakdown(e) {
     return parts;
 }
 
-// partial reports a finished group where some members succeeded and some failed.
-// A running group shows its failures in the bar and the counts instead.
-const partial = e => !!(e.phase === 'Partial' && e.members);
-
 // memberBar paints a group's bar in segments: succeeded, failed, running, pending.
 function memberBar(m) {
     const t = m.total || 1;
@@ -366,13 +362,11 @@ function makeRow() {
     const kind = el('span', 'kind');
     const retry = el('span', 'retry');
     const code = el('span', 'code');
-    const part = el('span', 'partial');
-    part.hidden = true;
     const name = el('span', 'name');
     const tags = el('span', 'tags');
     const grp = el('span', 'grp');
     const right = el('span', 'right');
-    top.append(ic, kind, part, code, retry, name, tags, grp, right);
+    top.append(ic, kind, code, retry, name, tags, grp, right);
     const bottom = el('div', 'line');
     const bar = el('div', 'bar');
     const fill = el('div', 'fill');
@@ -381,7 +375,7 @@ function makeRow() {
     const meta = el('span', 'meta');
     bottom.append(bar, err, meta);
     row.append(top, bottom);
-    row._r = { use: ic.firstChild, kind, part, code, retry, name, tags, grp, right, bar, fill, err, meta };
+    row._r = { use: ic.firstChild, kind, code, retry, name, tags, grp, right, bar, fill, err, meta };
     row._e = null;
     els.list.appendChild(row);
     return row;
@@ -402,12 +396,6 @@ function fillRow(row, e) {
     if (!prev || prev.kind !== e.kind) {
         r.kind.textContent = e.kind;
         row.classList.toggle('k-group', e.kind === 'group');
-    }
-    const partText = partial(e) ? `PARTIAL ${e.members.succeeded}/${e.members.total}` : '';
-    if (r.part.textContent !== partText) {
-        r.part.textContent = partText;
-        r.part.hidden = !partText;
-        r.part.title = partText ? `${e.members.succeeded} of ${e.members.total} members succeeded, ${e.members.failed} failed` : '';
     }
     const showCode = e.statusCode && (e.phase === 'Failed' || e.retry || e.phase === 'Running') ? e.statusCode : 0;
     if (r.code._v !== showCode) {
