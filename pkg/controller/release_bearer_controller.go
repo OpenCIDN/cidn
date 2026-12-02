@@ -25,8 +25,10 @@ import (
 	"github.com/OpenCIDN/cidn/pkg/clientset/versioned"
 	"github.com/OpenCIDN/cidn/pkg/informers/externalversions"
 	informers "github.com/OpenCIDN/cidn/pkg/informers/externalversions/task/v1alpha1"
+	"github.com/OpenCIDN/cidn/pkg/internal/utils"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/klog/v2"
@@ -36,6 +38,7 @@ type ReleaseBearerController struct {
 	handlerName    string
 	client         versioned.Interface
 	bearerInformer informers.BearerInformer
+	chunkInformer  informers.ChunkInformer
 	workqueue      workqueue.TypedDelayingInterface[string]
 	lastSeen       map[string]time.Time
 	lastSeenMut    sync.RWMutex
@@ -50,6 +53,7 @@ func NewReleaseBearerController(
 		handlerName:    handlerName,
 		client:         client,
 		bearerInformer: sharedInformerFactory.Task().V1alpha1().Bearers(),
+		chunkInformer:  sharedInformerFactory.Task().V1alpha1().Chunks(),
 		workqueue:      workqueue.NewTypedDelayingQueue[string](),
 		lastSeen:       map[string]time.Time{},
 	}
@@ -202,19 +206,48 @@ func (c *ReleaseBearerController) handler(ctx context.Context, name string) {
 		issuedAt := bearer.Status.TokenInfo.IssuedAt.Time
 		if expiresIn != 0 && !issuedAt.IsZero() {
 			expires := time.Duration(expiresIn) * time.Second
-
+			refreshAt := issuedAt.Add(expires * 3 / 4)
 			expirationTime := issuedAt.Add(expires)
-			if !expirationTime.After(time.Now()) {
-				err = c.client.TaskV1alpha1().Bearers().Delete(ctx, bearer.Name, metav1.DeleteOptions{})
-				if err != nil && !apierrors.IsNotFound(err) {
-					c.workqueue.AddAfter(name, 10*time.Second)
-					klog.Errorf("failed to delete bearer %s: %v", name, err)
-					return
-				}
+
+			now := time.Now()
+			if now.Before(refreshAt) {
+				c.workqueue.AddAfter(name, time.Until(refreshAt)+time.Second)
 				return
 			}
 
-			c.workqueue.AddAfter(name, time.Until(expirationTime)+10*time.Second)
+			if c.bearerInUse(name) {
+				// Chunks still need this bearer: fetch a new token rather than delete it, so
+				// they never go out without one and fail with 401.
+				_, err = utils.UpdateResourceStatusWithRetry(ctx, c.client.TaskV1alpha1().Bearers(), bearer, func(latest *v1alpha1.Bearer) *v1alpha1.Bearer {
+					if latest.Status.Phase != v1alpha1.BearerPhaseSucceeded ||
+						latest.Status.TokenInfo == nil ||
+						!latest.Status.TokenInfo.IssuedAt.Equal(&bearer.Status.TokenInfo.IssuedAt) {
+						return latest
+					}
+					latest.Status.HandlerName = ""
+					latest.Status.Phase = v1alpha1.BearerPhasePending
+					return latest
+				})
+				if err != nil && !apierrors.IsNotFound(err) {
+					klog.Errorf("failed to refresh bearer %s: %v", name, err)
+				} else if err == nil {
+					klog.Infof("Refreshing bearer %s, its token expires at %s", name, expirationTime.Format(time.RFC3339))
+				}
+				c.workqueue.AddAfter(name, 30*time.Second)
+				return
+			}
+
+			if now.Before(expirationTime) {
+				c.workqueue.AddAfter(name, time.Until(expirationTime)+time.Second)
+				return
+			}
+
+			err = c.client.TaskV1alpha1().Bearers().Delete(ctx, bearer.Name, metav1.DeleteOptions{})
+			if err != nil && !apierrors.IsNotFound(err) {
+				c.workqueue.AddAfter(name, 10*time.Second)
+				klog.Errorf("failed to delete bearer %s: %v", name, err)
+				return
+			}
 			return
 		}
 
@@ -235,4 +268,27 @@ func (c *ReleaseBearerController) handler(ctx context.Context, name string) {
 			return
 		}
 	}
+}
+
+// bearerInUse reports whether a chunk that may still run uses the bearer.
+func (c *ReleaseBearerController) bearerInUse(name string) bool {
+	chunks, err := c.chunkInformer.Lister().List(labels.Everything())
+	if err != nil {
+		// Keeping a bearer a little longer is harmless; deleting one in use is not.
+		return true
+	}
+	for _, chunk := range chunks {
+		if chunk.Spec.BearerName != name {
+			continue
+		}
+		switch chunk.Status.Phase {
+		case v1alpha1.ChunkPhasePending, v1alpha1.ChunkPhaseRunning, v1alpha1.ChunkPhaseUnknown:
+			return true
+		case v1alpha1.ChunkPhaseFailed:
+			if chunk.Status.Retryable {
+				return true
+			}
+		}
+	}
+	return false
 }

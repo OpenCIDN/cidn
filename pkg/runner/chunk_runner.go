@@ -73,6 +73,9 @@ type ChunkRunner struct {
 	signal         chan struct{}
 	updateDuration time.Duration
 	concurrencySem chan struct{}
+	// lightSem holds the chunks without a destination (bearer tokens, HEAD probes), so they
+	// do not wait behind long transfers. Nil means they share concurrencySem.
+	lightSem chan struct{}
 
 	recordMut sync.Mutex
 	record    map[string]struct{}
@@ -85,6 +88,7 @@ func NewChunkRunner(
 	sharedInformerFactory externalversions.SharedInformerFactory,
 	updateDuration time.Duration,
 	concurrency int,
+	lightConcurrency int,
 ) *ChunkRunner {
 	chunkInformer := taskv1alpha1.New(sharedInformerFactory, "", func(opt *metav1.ListOptions) {
 		opt.FieldSelector = "status.handlerName=,status.phase=Pending"
@@ -99,6 +103,9 @@ func NewChunkRunner(
 		updateDuration: updateDuration,
 		concurrencySem: make(chan struct{}, concurrency),
 		record:         map[string]struct{}{},
+	}
+	if lightConcurrency > 0 {
+		r.lightSem = make(chan struct{}, lightConcurrency)
 	}
 
 	r.chunkInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -241,7 +248,7 @@ func (r *ChunkRunner) processNextItem(ctx context.Context) bool {
 		return false
 	}
 
-	if len(r.concurrencySem) >= cap(r.concurrencySem) {
+	if r.slotsFull() {
 		select {
 		case <-r.signal:
 		case <-time.After(5 * time.Second):
@@ -1033,10 +1040,48 @@ type pendingStats struct {
 	pending, free, acquired, skipped, stale, conflicts int
 }
 
+// isLight reports whether a chunk only asks its source, like a bearer token or a HEAD probe.
+func isLight(chunk *v1alpha1.Chunk) bool {
+	return len(chunk.Spec.Destination) == 0
+}
+
+// semFor returns the semaphore that bounds the chunk's class.
+func (r *ChunkRunner) semFor(chunk *v1alpha1.Chunk) chan struct{} {
+	if r.lightSem != nil && isLight(chunk) {
+		return r.lightSem
+	}
+	return r.concurrencySem
+}
+
+func (r *ChunkRunner) slotsFull() bool {
+	full := len(r.concurrencySem) >= cap(r.concurrencySem)
+	if r.lightSem != nil {
+		full = full && len(r.lightSem) >= cap(r.lightSem)
+	}
+	return full
+}
+
 func (r *ChunkRunner) handlePending(ctx context.Context, chunks []*v1alpha1.Chunk, cb func(*v1alpha1.Chunk)) (pendingStats, error) {
-	stats := pendingStats{pending: len(chunks), free: cap(r.concurrencySem) - len(r.concurrencySem)}
+	// Free and used slots per semaphore; used counts chunks acquired or in the batch.
+	free := map[chan struct{}]int{r.concurrencySem: cap(r.concurrencySem) - len(r.concurrencySem)}
+	if r.lightSem != nil {
+		free[r.lightSem] = cap(r.lightSem) - len(r.lightSem)
+	}
+	used := map[chan struct{}]int{}
+	stats := pendingStats{pending: len(chunks)}
+	for _, n := range free {
+		stats.free += n
+	}
 	if stats.free <= 0 {
 		return stats, nil
+	}
+	allFull := func() bool {
+		for sem, n := range free {
+			if used[sem] < n {
+				return false
+			}
+		}
+		return true
 	}
 
 	resetBearers := make(map[string]struct{})
@@ -1060,7 +1105,9 @@ func (r *ChunkRunner) handlePending(ctx context.Context, chunks []*v1alpha1.Chun
 
 		for index, result := range results {
 			chunk := batch[index]
+			sem := r.semFor(chunk)
 			if result.err != nil {
+				used[sem]--
 				if apierrors.IsConflict(result.err) || apierrors.IsNotFound(result.err) {
 					r.unmarkRecord(chunk.Name)
 					stats.conflicts++
@@ -1073,16 +1120,17 @@ func (r *ChunkRunner) handlePending(ctx context.Context, chunks []*v1alpha1.Chun
 
 			updated := result.chunk
 			if updated.Status.HandlerName != r.handlerName {
+				used[sem]--
 				klog.Infof("Chunk %s was acquired by another handler", updated.Name)
 				r.unmarkRecord(updated.Name)
 				continue
 			}
 
-			r.concurrencySem <- struct{}{}
+			sem <- struct{}{}
 			stats.acquired++
 			go func() {
 				defer func() {
-					<-r.concurrencySem
+					<-sem
 					r.enqueueChunk()
 				}()
 				cb(updated)
@@ -1092,8 +1140,12 @@ func (r *ChunkRunner) handlePending(ctx context.Context, chunks []*v1alpha1.Chun
 	}
 
 	for _, chunk := range chunks {
-		if stats.acquired >= stats.free {
+		if allFull() {
 			break
+		}
+		sem := r.semFor(chunk)
+		if used[sem] >= free[sem] {
+			continue
 		}
 
 		if !r.markRecord(chunk.Name) {
@@ -1168,7 +1220,8 @@ func (r *ChunkRunner) handlePending(ctx context.Context, chunks []*v1alpha1.Chun
 		}
 
 		batch = append(batch, latest.DeepCopy())
-		if len(batch) >= stats.free-stats.acquired {
+		used[sem]++
+		if allFull() {
 			flush()
 		}
 	}
