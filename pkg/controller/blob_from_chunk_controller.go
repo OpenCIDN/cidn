@@ -38,7 +38,6 @@ import (
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/retry"
@@ -86,6 +85,8 @@ func NewBlobFromChunkController(
 		verifies:          map[types.UID]*sha256Verify{},
 		verifySem:         make(chan struct{}, 5),
 	}
+
+	addChunkIndexers(c.chunkInformer.Informer())
 
 	c.blobInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
@@ -417,11 +418,7 @@ func (c *BlobFromChunkController) fromChunks(ctx context.Context, blob *v1alpha1
 
 	mp = mp.DeepCopy()
 
-	chunks, err := chunkLister(c.chunkInformer.Informer().GetIndexer()).List(
-		labels.Everything(),
-		labels.SelectorFromSet(labels.Set{
-			BlobNameAnnotationKey: blob.Name,
-		}))
+	chunks, err := chunksOfBlob(c.chunkInformer.Informer().GetIndexer(), blob.Name)
 	if err != nil {
 		return fmt.Errorf("failed to list chunks: %w", err)
 	}
@@ -820,11 +817,7 @@ func verifyDestinationSha256(ctx context.Context, s3 *sss.SSS, dst *v1alpha1.Blo
 // deleteChunksInNonFinalStates deletes chunks that are in Running, Pending, or Unknown states
 // when a blob fails. This ensures cleanup of incomplete work when a blob cannot be completed.
 func (c *BlobFromChunkController) deleteChunksInNonFinalStates(ctx context.Context, blob *v1alpha1.Blob) {
-	chunks, err := chunkLister(c.chunkInformer.Informer().GetIndexer()).List(
-		labels.Everything(),
-		labels.SelectorFromSet(labels.Set{
-			BlobNameAnnotationKey: blob.Name,
-		}))
+	chunks, err := chunksOfBlob(c.chunkInformer.Informer().GetIndexer(), blob.Name)
 	if err != nil {
 		klog.Errorf("failed to list chunks for blob %s during cleanup: %v", blob.Name, err)
 		return
