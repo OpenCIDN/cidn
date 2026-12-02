@@ -945,3 +945,109 @@ func TestHandlePendingKeepsLightChunksOutOfDataSlots(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 }
+
+func TestOnlyProgressChanged(t *testing.T) {
+	base := v1alpha1.ChunkStatus{
+		HandlerName:           "runner-test",
+		Phase:                 v1alpha1.ChunkPhaseRunning,
+		Progress:              10,
+		SourceProgress:        10,
+		DestinationProgresses: []int64{10},
+	}
+	tests := []struct {
+		name   string
+		change func(*v1alpha1.ChunkStatus)
+		want   bool
+	}{
+		{name: "nothing", change: func(*v1alpha1.ChunkStatus) {}, want: true},
+		{name: "progress", change: func(s *v1alpha1.ChunkStatus) {
+			s.Progress, s.SourceProgress, s.DestinationProgresses = 20, 30, []int64{20}
+		}, want: true},
+		{name: "phase", change: func(s *v1alpha1.ChunkStatus) { s.Phase = v1alpha1.ChunkPhaseSucceeded }},
+		{name: "etags", change: func(s *v1alpha1.ChunkStatus) { s.Etags = []string{"etag"} }},
+		{name: "source response", change: func(s *v1alpha1.ChunkStatus) {
+			s.SourceResponse = &v1alpha1.ChunkHTTPResponse{StatusCode: 200}
+		}},
+		{name: "handler", change: func(s *v1alpha1.ChunkStatus) { s.HandlerName = "" }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			prev := base.DeepCopy()
+			cur := base.DeepCopy()
+			tt.change(cur)
+			if got := onlyProgressChanged(prev, cur); got != tt.want {
+				t.Errorf("got %t, want %t", got, tt.want)
+			}
+			if !reflect.DeepEqual(prev, base.DeepCopy()) {
+				t.Error("prev was modified")
+			}
+		})
+	}
+}
+
+func TestProgressUpdaterHoldsBackProgressButNotOtherChanges(t *testing.T) {
+	chunk := newTestChunk("running", 0, 0)
+	chunk.Status.HandlerName = "runner-test"
+	chunk.Status.Phase = v1alpha1.ChunkPhaseRunning
+	runner, client := newTestRunner(t, 1, []*v1alpha1.Chunk{chunk}, nil)
+	runner.updateDuration = 10 * time.Millisecond
+	runner.SetProgressUpdateDuration(400 * time.Millisecond)
+	updates := trackStatusUpdates(client, "chunks", nil)
+	current := newState(chunk)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	source := newReadCount(ctx, strings.NewReader(strings.Repeat("x", 1<<20)))
+	var destinations []*swmrCount
+	stop := sync.OnceFunc(runner.startProgressUpdater(ctx, cancel, current, &source, &destinations))
+	defer stop()
+
+	// Keep the progress moving on every tick.
+	moving, stopMoving := context.WithCancel(ctx)
+	defer stopMoving()
+	go func() {
+		buf := make([]byte, 16)
+		for moving.Err() == nil {
+			source.Read(buf)
+			time.Sleep(2 * time.Millisecond)
+		}
+	}()
+
+	time.Sleep(200 * time.Millisecond)
+	if n := len(updates.snapshot()); n != 1 {
+		t.Fatalf("got %d status writes in 200ms of moving progress, want only the first", n)
+	}
+
+	current.Update(func(ss *v1alpha1.Chunk) *v1alpha1.Chunk {
+		ss.Status.Etags = []string{"etag"}
+		return ss
+	})
+	time.Sleep(100 * time.Millisecond)
+	if n := len(updates.snapshot()); n != 2 {
+		t.Fatalf("got %d status writes after the etags changed, want 2", n)
+	}
+
+	// The progress goes out once the window has passed.
+	time.Sleep(500 * time.Millisecond)
+	if n := len(updates.snapshot()); n < 3 {
+		t.Fatalf("got %d status writes after the progress window, want at least 3", n)
+	}
+
+	// The last write carries the latest progress, however recent the one before.
+	stopMoving()
+	before := len(updates.snapshot())
+	stop()
+	// The last write happens on the updater's goroutine.
+	for deadline := time.Now().Add(time.Second); len(updates.snapshot()) == before && time.Now().Before(deadline); {
+		time.Sleep(5 * time.Millisecond)
+	}
+	updates.mut.Lock()
+	defer updates.mut.Unlock()
+	if len(updates.objects) != before+1 {
+		t.Fatalf("got %d writes on stop, want 1", len(updates.objects)-before)
+	}
+	last := updates.objects[len(updates.objects)-1].(*v1alpha1.Chunk)
+	if last.Status.SourceProgress != source.Count() {
+		t.Errorf("last write has progress %d, want %d", last.Status.SourceProgress, source.Count())
+	}
+}

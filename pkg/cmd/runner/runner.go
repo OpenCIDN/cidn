@@ -38,6 +38,7 @@ type flagpole struct {
 	InsecureSkipTLSVerify bool
 	Duration              time.Duration
 	UpdateDuration        time.Duration
+	ProgressDuration      time.Duration
 	HandlerName           string
 	Concurrency           int
 	LightConcurrency      int
@@ -46,6 +47,7 @@ type flagpole struct {
 func NewRunnerCommand(ctx context.Context) *cobra.Command {
 	flags := &flagpole{
 		UpdateDuration:   1 * time.Second,
+		ProgressDuration: 5 * time.Second,
 		Concurrency:      3,
 		LightConcurrency: 8,
 	}
@@ -81,7 +83,7 @@ func NewRunnerCommand(ctx context.Context) *cobra.Command {
 			ident := "runner-" + flags.HandlerName
 			klog.Infof("Starting runner with identity: %s for duration: %v", ident, flags.Duration)
 
-			runner := runner.NewRunner(ident, clientset, flags.UpdateDuration, flags.Concurrency, flags.LightConcurrency)
+			runner := runner.NewRunner(ident, clientset, flags.UpdateDuration, flags.ProgressDuration, flags.Concurrency, flags.LightConcurrency)
 
 			err = runner.Start(ctx)
 			if err != nil {
@@ -105,6 +107,7 @@ func NewRunnerCommand(ctx context.Context) *cobra.Command {
 	cmd.Flags().BoolVar(&flags.InsecureSkipTLSVerify, "insecure-skip-tls-verify", flags.InsecureSkipTLSVerify, "If true, the server's certificate will not be checked for validity. This will make your HTTPS connections insecure")
 	cmd.Flags().DurationVar(&flags.Duration, "duration", flags.Duration, "Duration for which the runner should run (e.g., 5m, 1h). If 0, runs indefinitely until context cancellation")
 	cmd.Flags().DurationVar(&flags.UpdateDuration, "update-duration", flags.UpdateDuration, "Duration between updating chunk statuses")
+	cmd.Flags().DurationVar(&flags.ProgressDuration, "progress-update-duration", flags.ProgressDuration, "Least duration between two chunk status updates that only move the progress; phase, result and error changes still go out every --update-duration")
 	cmd.Flags().StringVar(&flags.HandlerName, "handler-name", flags.HandlerName, "Name of the chunk handler to use")
 	cmd.Flags().IntVar(&flags.Concurrency, "concurrency", flags.Concurrency, "Number of concurrent chunk processors")
 	cmd.Flags().IntVar(&flags.LightConcurrency, "light-concurrency", flags.LightConcurrency, "Number of concurrent chunks without a destination, such as bearer tokens and HEAD probes, run apart from --concurrency; 0 runs them within --concurrency")

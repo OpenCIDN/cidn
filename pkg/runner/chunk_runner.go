@@ -72,7 +72,10 @@ type ChunkRunner struct {
 	httpClient     *http.Client
 	signal         chan struct{}
 	updateDuration time.Duration
-	concurrencySem chan struct{}
+	// progressDuration is the least time between two status writes that only move the
+	// progress. Zero writes the progress on every tick.
+	progressDuration time.Duration
+	concurrencySem   chan struct{}
 	// lightSem holds the chunks without a destination (bearer tokens, HEAD probes), so they
 	// do not wait behind long transfers. Nil means they share concurrencySem.
 	lightSem chan struct{}
@@ -775,10 +778,14 @@ func (r *ChunkRunner) startProgressUpdater(ctx context.Context, cancel func(), s
 		prevStatus     *v1alpha1.ChunkStatus
 		lastUpdateTime = time.Now()
 		// Read once: the goroutine below can outlive process, and tests change the variable.
-		staleWindow = staleResetAfter
+		staleWindow    = staleResetAfter
+		progressWindow = r.progressDuration
 	)
 
-	chunkFunc := func() {
+	// chunkFunc writes the chunk's status when it changed. A change of the progress alone
+	// waits for progressWindow, since each write costs the apiserver, etcd and every
+	// chunk watcher, while the phase, etags, sha256 and errors go out on the next tick.
+	chunkFunc := func(final bool) {
 		s.Update(func(ss *v1alpha1.Chunk) *v1alpha1.Chunk {
 			if *gsr != nil {
 				updateProgress(&ss.Status, &ss.Spec, *gsr, *gdrs)
@@ -806,6 +813,12 @@ func (r *ChunkRunner) startProgressUpdater(ctx context.Context, cancel func(), s
 				}
 				klog.Infof("Reset chunk status %s", chunk.Name)
 				cancel()
+				return ss
+			}
+
+			if !final && prevStatus != nil &&
+				time.Since(lastUpdateTime) < progressWindow &&
+				onlyProgressChanged(prevStatus, &ss.Status) {
 				return ss
 			}
 
@@ -865,11 +878,11 @@ func (r *ChunkRunner) startProgressUpdater(ctx context.Context, cancel func(), s
 		for {
 			select {
 			case <-ticker.C:
-				chunkFunc()
+				chunkFunc(false)
 				dur = r.updateDuration + time.Duration(rand.Intn(100))*time.Millisecond
 				ticker.Reset(dur)
 			case <-stop:
-				chunkFunc()
+				chunkFunc(true)
 				return
 			case <-ctx.Done():
 				return
@@ -877,6 +890,21 @@ func (r *ChunkRunner) startProgressUpdater(ctx context.Context, cancel func(), s
 		}
 	}()
 	return func() { close(stop) }
+}
+
+// SetProgressUpdateDuration sets the least time between two status writes of a chunk
+// that only move its progress. Other changes are still written every update duration.
+func (r *ChunkRunner) SetProgressUpdateDuration(d time.Duration) {
+	r.progressDuration = d
+}
+
+// onlyProgressChanged tells whether two statuses differ in their progress counters alone.
+func onlyProgressChanged(prev, cur *v1alpha1.ChunkStatus) bool {
+	a, b := *prev, *cur
+	a.Progress, b.Progress = 0, 0
+	a.SourceProgress, b.SourceProgress = 0, 0
+	a.DestinationProgresses, b.DestinationProgresses = nil, nil
+	return reflect.DeepEqual(&a, &b)
 }
 
 func (r *ChunkRunner) handleSha256AndFinalize(continues <-chan struct{}, chunk *v1alpha1.Chunk, s *state, swmr ioswmr.SWMR, etags []string, truncated bool) {
