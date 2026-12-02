@@ -51,6 +51,8 @@ func referenceAggregate(name string, members []*Entry) *Entry {
 	}
 	completed := agg.PendingChunks == 0 && agg.RunningChunks == 0 && idle == 0 && m.Running == 0 && m.Pending == 0
 	switch {
+	case completed && agg.Members.Failed > 0 && agg.Members.Succeeded > 0:
+		agg.Phase = PhasePartial
 	case completed && (m.Failed > 0 || agg.FailedChunks > 0):
 		agg.Phase = PhaseFailed
 	case completed:

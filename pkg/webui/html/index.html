@@ -35,6 +35,10 @@
             <line x1="9" y1="9" x2="15" y2="15" stroke="var(--c-failed)" stroke-width="2" />
             <line x1="15" y1="9" x2="9" y2="15" stroke="var(--c-failed)" stroke-width="2" />
         </symbol>
+        <symbol id="icon-Partial" viewBox="0 0 24 24">
+            <circle cx="12" cy="12" r="10" stroke="var(--c-partial)" stroke-width="2" fill="none" />
+            <path d="M12 6a6 6 0 0 1 0 12z" fill="var(--c-partial)" />
+        </symbol>
         <symbol id="icon-Succeeded" viewBox="0 0 24 24">
             <circle cx="12" cy="12" r="10" stroke="var(--c-succeeded)" stroke-width="2" fill="none" />
             <polyline points="9 12 12 15 16 10" stroke="var(--c-succeeded)" stroke-width="2" fill="none"
@@ -82,6 +86,10 @@
                 <button type="button" data-phase="Failed"><svg class="ico">
                         <use href="#icon-Failed"></use>
                     </svg>Failed <span class="count"></span></button>
+                <button type="button" data-phase="Partial" class="only-groups"
+                    title="Finished groups where some members succeeded and some failed"><svg class="ico">
+                        <use href="#icon-Partial"></use>
+                    </svg>Partial <span class="count"></span></button>
                 <button type="button" data-phase="Succeeded"><svg class="ico">
                         <use href="#icon-Succeeded"></use>
                     </svg>Succeeded <span class="count"></span></button>
@@ -138,8 +146,6 @@
                 title="Only entries that report errors or failed chunks or members">Errors only</button>
             <button type="button" class="ctl switch only-items" id="retried" aria-pressed="false"
                 title="Only items that were retried at least once">Retried</button>
-            <button type="button" class="ctl switch only-groups" id="partial" aria-pressed="false"
-                title="Finished groups where some members succeeded and some failed">Partial</button>
         </div>
         <div class="frow active" id="active-filters"></div>
         <div class="result-info" id="result-info"></div>

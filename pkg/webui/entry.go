@@ -40,10 +40,12 @@ const (
 	PhaseRunning   = "Running"
 	PhaseFailed    = "Failed"
 	PhaseSucceeded = "Succeeded"
+	// PhasePartial is only taken by groups: finished, with some members succeeded and some failed.
+	PhasePartial = "Partial"
 )
 
 // phases lists the normalized phases in display priority order.
-var phases = [...]string{PhaseRunning, PhasePending, PhaseFailed, PhaseSucceeded}
+var phases = [...]string{PhaseRunning, PhasePending, PhaseFailed, PhasePartial, PhaseSucceeded}
 
 // phaseIndex returns the index of a normalized phase in phases.
 func phaseIndex(phase string) int {
@@ -52,8 +54,10 @@ func phaseIndex(phase string) int {
 		return 0
 	case PhaseFailed:
 		return 2
-	case PhaseSucceeded:
+	case PhasePartial:
 		return 3
+	case PhaseSucceeded:
+		return 4
 	default:
 		return 1
 	}
@@ -163,7 +167,9 @@ func sameContent(a, b *Entry) bool {
 // finish fills derived fields. prev, if any, is the entry being replaced and is used
 // to share unchanged slices so that frequent progress updates allocate less.
 func (e *Entry) finish(prev *Entry) {
-	e.Phase = normalizePhase(e.Phase)
+	if e.Kind != KindGroup || e.Phase != PhasePartial {
+		e.Phase = normalizePhase(e.Phase)
+	}
 	if prev != nil {
 		if slices.Equal(prev.Tags, e.Tags) {
 			e.Tags = prev.Tags
@@ -445,6 +451,8 @@ func (g *groupAgg) entry(prev *Entry) *Entry {
 	completed := g.pending == 0 && g.running == 0 && g.idle == 0 && !hasRunning && !hasPending
 
 	switch {
+	case completed && shown.Failed > 0 && shown.Succeeded > 0:
+		e.Phase = PhasePartial
 	case completed && (hasFailed || g.failed > 0):
 		e.Phase = PhaseFailed
 	case completed:

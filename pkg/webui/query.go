@@ -50,9 +50,6 @@ type Filter struct {
 	HasError bool
 	// Retried selects entries that were retried at least once.
 	Retried bool
-	// Partial selects finished groups where some members succeeded and some failed,
-	// the ones shown with a PARTIAL badge. Such groups are in the Failed phase.
-	Partial bool
 }
 
 // Views select which kinds of entries a client lists.
@@ -93,7 +90,8 @@ func parseBool(s string) bool {
 }
 
 // ParseFilter parses a Filter from URL query parameters:
-// view, phase, kind, tag, handler, source, code (repeatable or comma-separated), group, q, error, retried and partial.
+// view, phase, kind, tag, handler, source, code (repeatable or comma-separated), group, q, error and retried.
+// partial=1, from before groups had a Partial phase, selects that phase alone.
 //
 // view=items lists only Blobs and Chunks (kind narrows them further), view=groups only group
 // aggregates (kind is ignored). Without a view, kind alone selects the kinds.
@@ -154,7 +152,11 @@ func ParseFilter(q url.Values) Filter {
 	}
 	f.HasError = parseBool(q.Get("error"))
 	f.Retried = parseBool(q.Get("retried"))
-	f.Partial = parseBool(q.Get("partial"))
+	if parseBool(q.Get("partial")) {
+		f.Phases = [len(phases)]bool{}
+		f.Phases[phaseIndex(PhasePartial)] = true
+		f.AnyPhase = false
+	}
 	return f
 }
 
@@ -180,10 +182,6 @@ func (f *Filter) MatchExceptPhase(e *Entry) bool {
 		return false
 	}
 	if f.Retried && e.Retry == 0 {
-		return false
-	}
-	if f.Partial && (e.Kind != KindGroup || e.Phase != PhaseFailed || e.Members == nil ||
-		e.Members.Failed == 0 || e.Members.Succeeded == 0) {
 		return false
 	}
 	if f.Codes != nil && !f.Codes[e.StatusCode] {
