@@ -85,6 +85,52 @@ select {
     letter-spacing: 0.04em;
 }
 
+/* Items and Groups are separate views; each hides the controls of the other. */
+.views {
+    display: inline-flex;
+    gap: 0.25rem;
+    padding: 0.2rem;
+    border-radius: calc(var(--radius) + 0.2rem);
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+}
+
+.views button {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    border: 0;
+    border-radius: var(--radius);
+    background: transparent;
+    padding: 0.2rem 0.8rem;
+    font-size: 0.9rem;
+    font-weight: 600;
+    color: var(--text-2);
+    cursor: pointer;
+}
+
+.views button:hover {
+    color: var(--text);
+}
+
+.views button[aria-selected="true"] {
+    background: var(--surface);
+    color: var(--text);
+    box-shadow: var(--shadow);
+}
+
+.views button:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -1px;
+}
+
+/* Every row of the groups view is a group: the kind badge would only repeat it. */
+body[data-view="groups"] .item .kind,
+body[data-view="groups"] .only-items,
+body[data-view="items"] .only-groups {
+    display: none;
+}
+
 .summary {
     display: flex;
     gap: 1rem;
@@ -421,6 +467,11 @@ button.ctl:hover {
     border-radius: 1rem;
     color: #fff;
     font-size: 0.8rem;
+}
+
+.pill-link {
+    color: inherit;
+    font-weight: 600;
 }
 
 .pill button {
@@ -878,6 +929,10 @@ main {
 
     .seg .ico {
         display: none;
+    }
+
+    .views button {
+        padding: 0.2rem 0.55rem;
     }
 
     #sort {
