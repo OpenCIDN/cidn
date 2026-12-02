@@ -35,6 +35,7 @@ import (
 	"github.com/aws/aws-sdk-go/service/s3"
 	"github.com/wzshiming/sss"
 	"golang.org/x/sync/errgroup"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -176,119 +177,42 @@ func (c *BlobFromChunkController) handler(ctx context.Context, name string) {
 	}
 
 	blob = blob.DeepCopy()
+	prevStatus := blob.Status.DeepCopy()
 
-	if blob.Spec.SkipHead {
+	switch {
+	case blob.Spec.SkipHead:
 		err = c.fromFirstChunk(ctx, blob)
-		if err != nil {
-			c.workqueue.AddAfter(name, 5*time.Second)
-			klog.Errorf("failed to update blob status for blob %s: %v", blob.Name, err)
-			return
-		}
-
-		blobStatus := blob.Status
-		_, err = utils.UpdateResourceStatusWithRetry(ctx, c.client.TaskV1alpha1().Blobs(), blob, func(blob *v1alpha1.Blob) *v1alpha1.Blob {
-			blob.Status = blobStatus
-			return blob
-		})
-		if err != nil {
-			c.workqueue.AddAfter(name, 5*time.Second)
-			klog.Errorf("failed to update blob status: %v", err)
-			return
-		}
-
-		c.workqueue.AddAfter(name, 10*time.Second)
-		return
-	}
-
-	if blob.Spec.ChunksNumber == 1 {
+	case blob.Spec.ChunksNumber == 1:
 		err = c.fromOneChunk(ctx, blob)
-		if err != nil {
-			c.workqueue.AddAfter(name, 5*time.Second)
-			klog.Errorf("failed to update blob status for blob %s: %v", blob.Name, err)
-			return
-		}
-
-		blobStatus := blob.Status
-		_, err = utils.UpdateResourceStatusWithRetry(ctx, c.client.TaskV1alpha1().Blobs(), blob, func(blob *v1alpha1.Blob) *v1alpha1.Blob {
-			blob.Status = blobStatus
-			return blob
-		})
-		if err != nil {
-			c.workqueue.AddAfter(name, 5*time.Second)
-			klog.Errorf("failed to update blob status: %v", err)
-			return
-		}
-
-		c.workqueue.AddAfter(name, 10*time.Second)
-		return
-	}
-
-	if blob.Status.Total == 0 {
+	case blob.Status.Total == 0:
 		err = c.fromHeadChunk(ctx, blob)
-		if err != nil {
-			c.workqueue.AddAfter(name, 5*time.Second)
-			klog.Errorf("failed to update blob status for blob %s: %v", blob.Name, err)
-			return
-		}
-
-		blobStatus := blob.Status
-		_, err = utils.UpdateResourceStatusWithRetry(ctx, c.client.TaskV1alpha1().Blobs(), blob, func(blob *v1alpha1.Blob) *v1alpha1.Blob {
-			blob.Status = blobStatus
-			return blob
-		})
-		if err != nil {
-			c.workqueue.AddAfter(name, 5*time.Second)
-			return
-		}
-
+	case blob.Spec.ChunksNumber == 0:
 		c.workqueue.AddAfter(name, 10*time.Second)
 		return
-	}
-
-	if blob.Spec.ChunksNumber == 0 {
-		c.workqueue.AddAfter(name, 10*time.Second)
-		return
-	}
-
-	if blob.Status.AcceptRanges {
+	case blob.Status.AcceptRanges:
 		err = c.fromChunks(ctx, blob)
-		if err != nil {
-			c.workqueue.AddAfter(name, 5*time.Second)
-			klog.Errorf("failed to update blob status for blob %s: %v", blob.Name, err)
-			return
-		}
-
-		blobStatus := blob.Status
-		_, err = utils.UpdateResourceStatusWithRetry(ctx, c.client.TaskV1alpha1().Blobs(), blob, func(blob *v1alpha1.Blob) *v1alpha1.Blob {
-			blob.Status = blobStatus
-			return blob
-		})
-		if err != nil {
-			c.workqueue.AddAfter(name, 5*time.Second)
-			klog.Errorf("failed to update blob status: %v", err)
-			return
-		}
-
-		c.workqueue.AddAfter(name, 10*time.Second)
-		return
+	default:
+		err = c.fromOneChunk(ctx, blob)
 	}
-
-	err = c.fromOneChunk(ctx, blob)
 	if err != nil {
 		c.workqueue.AddAfter(name, 5*time.Second)
 		klog.Errorf("failed to update blob status for blob %s: %v", blob.Name, err)
 		return
 	}
 
-	blobStatus := blob.Status
-	_, err = utils.UpdateResourceStatusWithRetry(ctx, c.client.TaskV1alpha1().Blobs(), blob, func(blob *v1alpha1.Blob) *v1alpha1.Blob {
-		blob.Status = blobStatus
-		return blob
-	})
-	if err != nil {
-		c.workqueue.AddAfter(name, 5*time.Second)
-		klog.Errorf("failed to update blob status: %v", err)
-		return
+	// Most passes are woken by a chunk update that leaves the blob as it was.
+	// Writing it anyway would cost an etcd write and wake every blob watcher.
+	if !equality.Semantic.DeepEqual(prevStatus, &blob.Status) {
+		blobStatus := blob.Status
+		_, err = utils.UpdateResourceStatusWithRetry(ctx, c.client.TaskV1alpha1().Blobs(), blob, func(blob *v1alpha1.Blob) *v1alpha1.Blob {
+			blob.Status = blobStatus
+			return blob
+		})
+		if err != nil {
+			c.workqueue.AddAfter(name, 5*time.Second)
+			klog.Errorf("failed to update blob status: %v", err)
+			return
+		}
 	}
 
 	c.workqueue.AddAfter(name, 10*time.Second)
