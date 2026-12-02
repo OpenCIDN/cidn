@@ -754,6 +754,18 @@ func TestCommitIsRecordedInTheMultipartBeforeTheSha256Check(t *testing.T) {
 
 	c.handler(context.Background(), blob.Name)
 
+	// The worker does not wait for the object to be read back.
+	if got := getBlob(t, client, blob.Name); got.Status.Phase != v1alpha1.BlobPhaseRunning {
+		t.Errorf("phase %s before the sha256 check ended, want %s", got.Status.Phase, v1alpha1.BlobPhaseRunning)
+	}
+	waitForQueued(t, c, blob.Name)
+	committed := requests()
+	// The cache still holds the upload ID, but the pass must not commit again.
+	c.handler(context.Background(), blob.Name)
+
+	if got := requests(); !reflect.DeepEqual(got, committed) {
+		t.Errorf("store requests %q after the commit, want %q", got, committed)
+	}
 	if got := getBlob(t, client, blob.Name); got.Status.Phase != v1alpha1.BlobPhaseFailed || len(got.Status.Conditions) != 1 || got.Status.Conditions[0].Type != "Sha256Verification" {
 		t.Errorf("phase %s, conditions %v; want %s with Sha256Verification", got.Status.Phase, got.Status.Conditions, v1alpha1.BlobPhaseFailed)
 	}
@@ -871,5 +883,24 @@ func TestRejectedCommitFailsTheBlobAndKeepsItsUploadIDs(t *testing.T) {
 				t.Errorf("upload IDs %q, want %q kept", got, tt.uploadIDs)
 			}
 		})
+	}
+}
+
+// waitForQueued waits for name to be queued at once, as a finished background sha256 check does.
+func waitForQueued(t *testing.T, c *BlobFromChunkController, name string) {
+	t.Helper()
+	got := make(chan string, 1)
+	go func() {
+		key, _ := c.workqueue.Get()
+		c.workqueue.Done(key)
+		got <- key
+	}()
+	select {
+	case key := <-got:
+		if key != name {
+			t.Fatalf("queued %q, want %q", key, name)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatalf("%q was not queued after the sha256 check", name)
 	}
 }
