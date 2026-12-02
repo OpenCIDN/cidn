@@ -521,8 +521,7 @@ func (c *BlobFromChunkController) fromChunks(ctx context.Context, blob *v1alpha1
 	}
 
 	updateEtagFunc := func() {
-		_, err = c.client.TaskV1alpha1().Multiparts().Update(ctx, mp, metav1.UpdateOptions{})
-		if err != nil {
+		if err := c.updateUploadEtags(ctx, mp); err != nil {
 			klog.Errorf("Failed to update multipart %s: %v", mp.Name, err)
 		}
 	}
@@ -562,7 +561,7 @@ func (c *BlobFromChunkController) fromChunks(ctx context.Context, blob *v1alpha1
 		}
 		blob.Status.Phase = v1alpha1.BlobPhaseRunning
 		if updateEtag {
-			go updateEtagFunc()
+			updateEtagFunc()
 		}
 		return nil
 	}
@@ -570,7 +569,7 @@ func (c *BlobFromChunkController) fromChunks(ctx context.Context, blob *v1alpha1
 	if blob.Spec.ChunksNumber != succeededCount {
 		blob.Status.Phase = v1alpha1.BlobPhaseRunning
 		if updateEtag {
-			go updateEtagFunc()
+			updateEtagFunc()
 		}
 		return nil
 	}
@@ -709,6 +708,48 @@ func (c *BlobFromChunkController) fromChunks(ctx context.Context, blob *v1alpha1
 
 	utils.SetBlobTerminalPhase(blob, v1alpha1.BlobPhaseSucceeded)
 	return nil
+}
+
+// updateUploadEtags writes the part etags recorded in mp to the API server.
+// mp usually comes from the informer cache and may be stale, so on a conflict
+// the recorded parts are merged into the latest multipart and the update is retried.
+func (c *BlobFromChunkController) updateUploadEtags(ctx context.Context, mp *v1alpha1.Multipart) error {
+	etags := mp.UploadEtags
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		_, err := c.client.TaskV1alpha1().Multiparts().Update(ctx, mp, metav1.UpdateOptions{})
+		if !apierrors.IsConflict(err) {
+			return err
+		}
+		latest, getErr := c.client.TaskV1alpha1().Multiparts().Get(ctx, mp.Name, metav1.GetOptions{})
+		if getErr != nil {
+			return getErr
+		}
+		merged, changed := mergeUploadEtags(latest.UploadEtags, etags)
+		if !changed {
+			// The latest multipart already holds every part recorded here.
+			return nil
+		}
+		latest.UploadEtags = merged
+		mp = latest
+		return err
+	})
+}
+
+// mergeUploadEtags fills the parts missing from latest with those recorded in etags.
+// It never overwrites a part latest already holds.
+func mergeUploadEtags(latest, etags []v1alpha1.UploadEtags) ([]v1alpha1.UploadEtags, bool) {
+	changed := false
+	if missing := len(etags) - len(latest); missing > 0 {
+		latest = append(latest, make([]v1alpha1.UploadEtags, missing)...)
+		changed = true
+	}
+	for i, e := range etags {
+		if latest[i].Size == 0 && len(latest[i].Etags) == 0 && (e.Size != 0 || len(e.Etags) != 0) {
+			latest[i] = e
+			changed = true
+		}
+	}
+	return latest, changed
 }
 
 // partSize is the size of the part a succeeded chunk uploaded.
