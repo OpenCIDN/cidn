@@ -105,7 +105,7 @@ func TestBuildChunkMakesARangePartOfTheUpload(t *testing.T) {
 				BlobNameAnnotationKey:                   "blob",
 				v1alpha1.WebuiGroupAnnotation:           "group",
 				v1alpha1.WebuiGroupIgnoreSizeAnnotation: "true",
-				v1alpha1.WebuiDisplayNameAnnotation:     "Part 2 of layer",
+				v1alpha1.WebuiDisplayNameAnnotation:     "Part 2/3 of layer",
 			},
 		},
 		Spec: v1alpha1.ChunkSpec{
@@ -384,7 +384,7 @@ func TestFirstChunkGetsTheFirstSourceIntoPartOne(t *testing.T) {
 		BlobNameAnnotationKey:                   "blob",
 		v1alpha1.WebuiGroupAnnotation:           "group",
 		v1alpha1.WebuiGroupIgnoreSizeAnnotation: "true",
-		v1alpha1.WebuiDisplayNameAnnotation:     "Part 1 of layer",
+		v1alpha1.WebuiDisplayNameAnnotation:     "Part 1/4 of layer",
 	}
 	if !reflect.DeepEqual(chunk.Annotations, wantAnnotations) {
 		t.Errorf("annotations %v, want %v", chunk.Annotations, wantAnnotations)
@@ -775,5 +775,24 @@ func TestBothControllersOpenNoSecondUploadAfterTheCommit(t *testing.T) {
 				t.Errorf("created %v, want nothing", got)
 			}
 		})
+	}
+}
+
+func TestPartDisplayName(t *testing.T) {
+	tests := []struct {
+		num, total int64
+		want       string
+	}{
+		{1, 1, "Part 1/1 of layer"},
+		{2, 9, "Part 2/9 of layer"},
+		{3, 12, "Part 03/12 of layer"},
+		{12, 12, "Part 12/12 of layer"},
+		{7, 100, "Part 007/100 of layer"},
+		{2, 0, "Part 2 of layer"},
+	}
+	for _, tt := range tests {
+		if got := partDisplayName(tt.num, tt.total, "layer"); got != tt.want {
+			t.Errorf("partDisplayName(%d, %d) = %q, want %q", tt.num, tt.total, got, tt.want)
+		}
 	}
 }
