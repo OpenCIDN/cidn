@@ -580,6 +580,15 @@ func (c *BlobToChunkController) buildChunk(blob *v1alpha1.Blob, name string, num
 	return chunk, nil
 }
 
+// partDisplayName names part num of total for the WebUI, as "Part 03/12 of name".
+// num is zero-padded to the width of total so that names sort in part order.
+func partDisplayName(num, total int64, name string) string {
+	if total < num {
+		return fmt.Sprintf("Part %d of %s", num, name)
+	}
+	return fmt.Sprintf("Part %0*d/%d of %s", decimalStringLength(total), num, total, name)
+}
+
 // newPartChunk builds what every chunk uploading part num of the blob shares.
 func (c *BlobToChunkController) newPartChunk(blob *v1alpha1.Blob, name string, num int64, uploadIDs []string) (*v1alpha1.Chunk, error) {
 	chunk := &v1alpha1.Chunk{
@@ -610,7 +619,7 @@ func (c *BlobToChunkController) newPartChunk(blob *v1alpha1.Blob, name string, n
 	if blobName == "" {
 		blobName = blob.Name
 	}
-	chunk.Annotations[v1alpha1.WebuiDisplayNameAnnotation] = fmt.Sprintf("Part %d of %s", num, blobName)
+	chunk.Annotations[v1alpha1.WebuiDisplayNameAnnotation] = partDisplayName(num, blob.Spec.ChunksNumber, blobName)
 
 	for j, dst := range blob.Spec.Destination {
 		s3 := c.s3[dst.Name]
