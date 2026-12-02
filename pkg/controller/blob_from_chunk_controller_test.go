@@ -906,3 +906,46 @@ func waitForQueued(t *testing.T, c *BlobFromChunkController, name string) {
 		t.Fatalf("%q was not queued after the sha256 check", name)
 	}
 }
+
+func TestBlobStatusIsWrittenOnlyWhenItChanges(t *testing.T) {
+	blob := newTestBlob()
+	blob.Spec.ChunksNumber = 1
+	blob.Status.Total = 100
+	blob.Status.RunningChunks = 1
+	blob.Status.Progress = 10
+	chunk := newTestChunk(buildFullChunkName(blob.Name), blob, v1alpha1.ChunkPhaseRunning)
+	chunk.Status.Progress = 10
+	c, client := newTestFromChunkController(t, blob, chunk)
+
+	statusUpdates := func() int {
+		n := 0
+		for _, action := range client.Actions() {
+			if action.GetVerb() == "update" && action.GetResource().Resource == "blobs" && action.GetSubresource() == "status" {
+				n++
+			}
+		}
+		return n
+	}
+
+	c.handler(context.Background(), blob.Name)
+	if n := statusUpdates(); n != 0 {
+		t.Fatalf("an unchanged status was written %d times", n)
+	}
+
+	chunk = chunk.DeepCopy()
+	chunk.Status.Progress = 20
+	if err := c.chunkInformer.Informer().GetIndexer().Update(chunk); err != nil {
+		t.Fatal(err)
+	}
+	c.handler(context.Background(), blob.Name)
+	if n := statusUpdates(); n != 1 {
+		t.Fatalf("a changed status was written %d times, want 1", n)
+	}
+	got, err := client.TaskV1alpha1().Blobs().Get(context.Background(), blob.Name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.Progress != 20 {
+		t.Errorf("progress %d, want 20", got.Status.Progress)
+	}
+}
