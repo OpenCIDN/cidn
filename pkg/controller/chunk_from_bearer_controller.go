@@ -27,7 +27,6 @@ import (
 	"github.com/OpenCIDN/cidn/pkg/internal/utils"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/klog/v2"
@@ -57,6 +56,8 @@ func NewChunkFromBearerController(
 		workqueue:      workqueue.NewTypedDelayingQueue[string](),
 		concurrency:    5,
 	}
+
+	addChunkIndexers(c.chunkInformer.Informer())
 
 	c.bearerInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
@@ -119,7 +120,7 @@ func (c *ChunkFromBearerController) handler(ctx context.Context, name string) {
 
 	switch bearer.Status.Phase {
 	case v1alpha1.BearerPhaseSucceeded:
-		chunks, err := c.chunkInformer.Lister().List(labels.Everything())
+		chunks, err := chunksByIndex(c.chunkInformer.Informer().GetIndexer(), chunkByBearerIndex, name)
 		if err != nil {
 			c.workqueue.AddAfter(name, 5*time.Second)
 			klog.Errorf("failed to list chunks: %v", err)
@@ -128,9 +129,6 @@ func (c *ChunkFromBearerController) handler(ctx context.Context, name string) {
 
 		var retry bool
 		for _, chunk := range chunks {
-			if chunk.Spec.BearerName != name {
-				continue
-			}
 			if chunk.Status.Phase != v1alpha1.ChunkPhaseFailed {
 				continue
 			}

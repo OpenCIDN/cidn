@@ -33,7 +33,6 @@ import (
 	"golang.org/x/sync/errgroup"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/klog/v2"
@@ -68,6 +67,8 @@ func NewBlobToChunkController(
 		workqueue:         workqueue.NewTypedDelayingQueue[string](),
 		concurrency:       5,
 	}
+
+	addChunkIndexers(c.chunkInformer.Informer())
 
 	c.blobInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
@@ -117,11 +118,7 @@ func (c *BlobToChunkController) runWorker(ctx context.Context) {
 }
 
 func (c *BlobToChunkController) cleanupBlob(blob *v1alpha1.Blob) {
-	chunks, err := chunkLister(c.chunkInformer.Informer().GetIndexer()).List(
-		labels.Everything(),
-		labels.SelectorFromSet(labels.Set{
-			BlobNameAnnotationKey: blob.Name,
-		}))
+	chunks, err := chunksOfBlob(c.chunkInformer.Informer().GetIndexer(), blob.Name)
 	if err != nil {
 		klog.Errorf("failed to list chunks for blob %s: %v", blob.Name, err)
 	}
@@ -850,11 +847,7 @@ func (c *BlobToChunkController) scheduleChunkCreation(ctx context.Context, chunk
 
 func (c *BlobToChunkController) toChunks(ctx context.Context, blob *v1alpha1.Blob) error {
 	// Get existing chunks and count by phase
-	chunks, err := chunkLister(c.chunkInformer.Informer().GetIndexer()).List(
-		labels.Everything(),
-		labels.SelectorFromSet(labels.Set{
-			BlobNameAnnotationKey: blob.Name,
-		}))
+	chunks, err := chunksOfBlob(c.chunkInformer.Informer().GetIndexer(), blob.Name)
 	if err != nil {
 		return err
 	}
