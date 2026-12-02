@@ -823,17 +823,6 @@ main {
     margin: 1rem 0 0.5rem;
 }
 
-.partial {
-    flex: none;
-    font-size: 0.72rem;
-    font-weight: 600;
-    color: var(--c-partial);
-    border: 1px solid currentColor;
-    border-radius: 0.25rem;
-    padding: 0 0.35rem;
-    font-variant-numeric: tabular-nums;
-}
-
 .members-bar {
     height: 0.6rem;
     margin-bottom: 0.6rem;
