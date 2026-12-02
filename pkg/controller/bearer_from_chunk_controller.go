@@ -177,7 +177,12 @@ func (c *BearerFromChunkController) handler(ctx context.Context, name string) {
 		}
 
 		if bti.IssuedAt.IsZero() {
-			bti.IssuedAt = chunk.CreationTimestamp
+			// The token was issued while the chunk ran, not while it waited in the queue.
+			if chunk.Status.CompletionTime != nil {
+				bti.IssuedAt = *chunk.Status.CompletionTime
+			} else {
+				bti.IssuedAt = chunk.CreationTimestamp
+			}
 		}
 
 		_, err = utils.UpdateResourceStatusWithRetry(ctx, c.client.TaskV1alpha1().Bearers(), bearer, func(bearer *v1alpha1.Bearer) *v1alpha1.Bearer {
