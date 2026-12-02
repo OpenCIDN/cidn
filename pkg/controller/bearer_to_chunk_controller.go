@@ -109,8 +109,19 @@ func (c *BearerToChunkController) runWorker(ctx context.Context) {
 
 func (c *BearerToChunkController) cleanupBearer(bearer *v1alpha1.Bearer) {
 	chunkName := buildBearerChunkName(bearer.Name)
-	err := c.client.TaskV1alpha1().Chunks().Delete(context.Background(), chunkName, metav1.DeleteOptions{})
+
+	// The chunk is usually already removed by BearerFromChunkController once the
+	// bearer succeeds, so skip the API call if it is not in the informer cache.
+	_, err := c.chunkInformer.Lister().Get(chunkName)
 	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return
+		}
+		klog.Errorf("failed to get chunk %s for bearer %s: %v", chunkName, bearer.Name, err)
+	}
+
+	err = c.client.TaskV1alpha1().Chunks().Delete(context.Background(), chunkName, metav1.DeleteOptions{})
+	if err != nil && !apierrors.IsNotFound(err) {
 		klog.Errorf("failed to delete chunks for bearer %s: %v", bearer.Name, err)
 	}
 }
