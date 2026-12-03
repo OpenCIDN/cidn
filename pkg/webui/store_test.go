@@ -20,8 +20,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/rand"
+	"reflect"
 	"testing"
 	"time"
+
+	"github.com/OpenCIDN/cidn/pkg/apis/task/v1alpha1"
 )
 
 // referenceAggregate is the former full-scan group aggregation, kept to check the incremental one.
@@ -322,5 +325,47 @@ func BenchmarkStoreUpdateLargeGroup(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		s.Upsert(&Entry{ID: fmt.Sprintf("chunk:%d", i%n), Kind: KindChunk, Name: fmt.Sprint(i % n), Group: "big", Phase: PhaseRunning, Total: 100, Progress: int64(i%99 + 1)})
+	}
+}
+
+func TestRunnerFacetsFromRunnerObjects(t *testing.T) {
+	s := NewStore()
+	now := time.Unix(1000, 0)
+	s.now = func() time.Time { return now }
+	s.lastTick = now
+
+	beat := time.UnixMilli(990_000)
+	s.ObserveRunner("idle", &runnerInfo{phase: v1alpha1.RunnerPhaseReady, capacity: 4, lightCapacity: 8, version: "v1", heartbeat: beat})
+	s.ObserveRunner("fast", &runnerInfo{phase: v1alpha1.RunnerPhaseReady, bandwidth: 5000, throughput: v1alpha1.RunnerThroughput{Ingress: 3000, Egress: 2000},
+		hosts: []RunnerHostFacet{{Host: "src.example", Speed: 3000, Running: 1}}})
+	s.ObserveRunner("lost", &runnerInfo{phase: v1alpha1.RunnerPhaseUnknown, capacity: 2, unschedulable: true, heartbeat: beat})
+	// A runner too old to report itself shows up from the chunks it holds.
+	s.ObserveChunk("c1", &chunkState{handler: "legacy", running: true})
+	s.ObserveChunk("c2", &chunkState{handler: "idle", running: true})
+	now = now.Add(time.Second)
+	s.Flush()
+
+	want := []RunnerFacet{
+		{Name: "fast", Phase: "Ready", Bandwidth: 5000, Upload: 2000, Hosts: []RunnerHostFacet{{Host: "src.example", Speed: 3000, Running: 1}}, Speed: 3000},
+		{Name: "idle", Phase: "Ready", Capacity: 4, LightCapacity: 8, Version: "v1", Heartbeat: 990_000, Running: 1},
+		{Name: "legacy", Running: 1},
+		{Name: "lost", Phase: "Unknown", Unschedulable: true, Capacity: 2, Heartbeat: 990_000},
+	}
+	if got := s.runnerFacets(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("runners = %+v, want %+v", got, want)
+	}
+
+	// Idle runners with a Runner object stay listed; a deleted one goes.
+	s.ObserveChunk("c1", nil)
+	s.ObserveChunk("c2", nil)
+	s.ObserveRunner("lost", nil)
+	s.ObserveRunner("fast", nil)
+	for i := 0; i < 20; i++ {
+		now = now.Add(time.Second)
+		s.Flush()
+	}
+	got := s.runnerFacets()
+	if len(got) != 1 || got[0].Name != "idle" || got[0].Running != 0 {
+		t.Fatalf("runners = %+v, want only idle", got)
 	}
 }

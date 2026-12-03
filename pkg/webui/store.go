@@ -98,6 +98,8 @@ type Store struct {
 	runners   map[string]*runnerStat
 	blobCodes map[string]int
 	lastTick  time.Time
+	// runnerInfos holds the Runner objects, by name.
+	runnerInfos map[string]runnerInfo
 
 	subs map[*subscriber]struct{}
 	now  func() time.Time
@@ -106,23 +108,24 @@ type Store struct {
 // NewStore returns an empty Store.
 func NewStore() *Store {
 	return &Store{
-		entries:    map[string]*Entry{},
-		groups:     map[string]*groupAgg{},
-		pending:    map[string]*Entry{},
-		kindCount:  map[string]int{},
-		phaseCount: map[string]*[len(phases)]int{},
-		tags:       newValueCounter(),
-		handlers:   newValueCounter(),
-		sources:    newValueCounter(),
-		groupSizes: newValueCounter(),
-		codes:      newValueCounter(),
-		ttls:       newValueCounter(),
-		chunks:     map[string]chunkState{},
-		runners:    map[string]*runnerStat{},
-		blobCodes:  map[string]int{},
-		lastTick:   time.Now(),
-		subs:       map[*subscriber]struct{}{},
-		now:        time.Now,
+		entries:     map[string]*Entry{},
+		groups:      map[string]*groupAgg{},
+		pending:     map[string]*Entry{},
+		kindCount:   map[string]int{},
+		phaseCount:  map[string]*[len(phases)]int{},
+		tags:        newValueCounter(),
+		handlers:    newValueCounter(),
+		sources:     newValueCounter(),
+		groupSizes:  newValueCounter(),
+		codes:       newValueCounter(),
+		ttls:        newValueCounter(),
+		chunks:      map[string]chunkState{},
+		runners:     map[string]*runnerStat{},
+		blobCodes:   map[string]int{},
+		runnerInfos: map[string]runnerInfo{},
+		lastTick:    time.Now(),
+		subs:        map[*subscriber]struct{}{},
+		now:         time.Now,
 	}
 }
 

@@ -40,6 +40,12 @@ func (runnerAuthorizer) Authorize(ctx context.Context, a authorizer.Attributes) 
 	}
 
 	switch a.GetResource() {
+	case "runners":
+		// Runners report themselves.
+		switch a.GetSubresource() {
+		case "", "status":
+			return authorizer.DecisionAllow, "", nil
+		}
 	case "chunks", "bearers":
 		switch a.GetSubresource() {
 		case "":

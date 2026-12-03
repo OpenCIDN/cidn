@@ -34,10 +34,12 @@ Orchestrates the lifecycle of CIDN resources:
 - **Chunk Controller**: Handles chunk state transitions
 - **Bearer Controller**: Manages authentication tokens
 - **Release Controllers**: Cleanup and resource management
+- **Chunk Scheduler**: Assigns pending chunks to the runners that report themselves, within their capacity; returns the chunks of a runner silent for 40s and marks its `Runner` `Unknown` (as a Node goes `NotReady/Unknown`), and deletes the `Runner` after 2 hours offline. It measures each runner's download speed from each source host from chunk progress, and keeps a runner off a host for as long as the host's `429 Too Many Requests` (and its `Retry-After`) asks. A chunk with a destination goes to the runner it should download fastest on: the speed one chunk of the runner got from the chunk's source host lately (as the runner reports it, else as measured), shared with the chunks of that host the runner already holds; runners not measured with the host count as average, so they get tried. Chunks without a destination go to the runner with the most free slots
 
 ### 3. Runner
 Executes actual download/upload tasks:
-- Processes chunks assigned to it
+- Reports itself as a `Runner` resource with its capacity and a heartbeat, as a kubelet reports its Node
+- Watches and runs only the chunks the controller manager assigns to it
 - Handles HTTP requests with resume capability
 - Verifies checksums (SHA256)
 - Reports progress back to API server
@@ -144,6 +146,14 @@ Parameters:
 Key configuration options:
 - `--master`: API server endpoint
 - `--handler-name`: Unique name for this runner instance
+- `--concurrency` / `--light-concurrency`: Chunks run at once, with and without a destination
+- `--heartbeat-duration`: Interval between reports of the runner (default 10s)
+- `--update-duration`: Interval between progress updates of running chunks (default 5s)
+- `--bandwidth`: Bytes per second the runner can download, like `100Mi`; reported as `status.capacity.bandwidth`, and the scheduler stops assigning transfers to a runner using 90% of it
+
+The runner reports `status.capacity` (`chunks`, and `lightChunks` when `--light-concurrency` is set) and renews `status.heartbeatTime`. Set `spec.unschedulable: true` on a `Runner` to stop new assignments to it, like cordoning a node. `status.phase` is `Ready`, `Draining` while it shuts down, or `Unknown` once it stopped reporting without shutting down; its next heartbeat sets it back to `Ready`. Each heartbeat also reports `status.throughput` (download and upload bytes per second) and `status.hosts`: the busiest hosts the runner talks to, with their speed, requests in flight and, after a `429`, `throttledUntil` from the `Retry-After`. The scheduler keeps the runner off a throttled host until then. The WebUI's runner panel lists the `Runner` objects with their phase, load, bandwidth and hosts.
+
+Upgrade the apiserver first, then the controller manager, then the runners: a runner of this version only runs assigned chunks, so it stays idle under an older controller manager. Older runners keep claiming pending chunks themselves alongside the new ones.
 
 Example:
 ```bash

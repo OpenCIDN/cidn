@@ -33,3 +33,7 @@ type ChunkListerExpansion interface{}
 // MultipartListerExpansion allows custom methods to be added to
 // MultipartLister.
 type MultipartListerExpansion interface{}
+
+// RunnerListerExpansion allows custom methods to be added to
+// RunnerLister.
+type RunnerListerExpansion interface{}

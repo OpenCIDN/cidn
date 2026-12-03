@@ -32,6 +32,8 @@ type Interface interface {
 	Chunks() ChunkInformer
 	// Multiparts returns a MultipartInformer.
 	Multiparts() MultipartInformer
+	// Runners returns a RunnerInformer.
+	Runners() RunnerInformer
 }
 
 type version struct {
@@ -63,4 +65,9 @@ func (v *version) Chunks() ChunkInformer {
 // Multiparts returns a MultipartInformer.
 func (v *version) Multiparts() MultipartInformer {
 	return &multipartInformer{factory: v.factory, tweakListOptions: v.tweakListOptions}
+}
+
+// Runners returns a RunnerInformer.
+func (v *version) Runners() RunnerInformer {
+	return &runnerInformer{factory: v.factory, tweakListOptions: v.tweakListOptions}
 }
