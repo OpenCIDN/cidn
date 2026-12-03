@@ -20,38 +20,54 @@ import (
 	"context"
 	"time"
 
+	"github.com/OpenCIDN/cidn/pkg/apis/task/v1alpha1"
 	"github.com/OpenCIDN/cidn/pkg/clientset/versioned"
 	"github.com/OpenCIDN/cidn/pkg/informers/externalversions"
 )
 
-// ChunkRunner executes Chunk tasks
+// Runner executes Chunk tasks and reports itself as a Runner object
 type Runner struct {
-	chunk *ChunkRunner
+	chunk    *ChunkRunner
+	registry *registry
 
 	sharedInformerFactory externalversions.SharedInformerFactory
 }
 
-// NewChunkRunner creates a new Runner instance
-func NewRunner(handlerName string, client versioned.Interface, updateDuration time.Duration, concurrency, lightConcurrency int) *Runner {
+// NewRunner creates a new Runner instance. bandwidth is the bytes per second the
+// runner can download, reported as capacity; 0 leaves it unknown.
+func NewRunner(handlerName string, client versioned.Interface, updateDuration, heartbeatDuration time.Duration, concurrency, lightConcurrency int, bandwidth int64) *Runner {
 	sharedInformerFactory := externalversions.NewSharedInformerFactory(client, 0)
+	chunk := NewChunkRunner(handlerName, client, sharedInformerFactory, updateDuration, concurrency, lightConcurrency)
+	registry := newRegistry(handlerName, client, heartbeatDuration, concurrency, lightConcurrency)
+	registry.meter = chunk.meter
+	if bandwidth > 0 {
+		registry.capacity[v1alpha1.RunnerCapacityBandwidth] = bandwidth
+	}
 	return &Runner{
-		chunk:                 NewChunkRunner(handlerName, client, sharedInformerFactory, updateDuration, concurrency, lightConcurrency),
+		chunk:                 chunk,
+		registry:              registry,
 		sharedInformerFactory: sharedInformerFactory,
 	}
 }
 
 // Shutdown stops the runner
 func (r *Runner) Shutdown(ctx context.Context) error {
+	r.registry.shutdown(ctx)
+
 	err := r.chunk.Release(ctx)
 	if err != nil {
 		return err
 	}
 
+	r.registry.remove(ctx)
 	return nil
 }
 
 // Start starts the runner
 func (r *Runner) Start(ctx context.Context) error {
+	// Report the runner first, so a controller can assign chunks to it.
+	r.registry.start(ctx)
+
 	err := r.chunk.Start(ctx)
 	if err != nil {
 		return err

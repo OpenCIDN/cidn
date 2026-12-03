@@ -29,6 +29,7 @@ type ControllerManager struct {
 	bearerController  *BearerController
 	blobController    *BlobController
 	releaseController *ReleaseController
+	chunkScheduler    *ChunkSchedulerController
 
 	sharedInformerFactory externalversions.SharedInformerFactory
 }
@@ -55,7 +56,14 @@ func NewControllerManager(handlerName string, client *versioned.Clientset, s3 ma
 		users,
 	)
 
+	chunkScheduler := NewChunkSchedulerController(
+		handlerName,
+		client,
+		sharedInformerFactory,
+	)
+
 	return &ControllerManager{
+		chunkScheduler:        chunkScheduler,
 		blobController:        blobController,
 		releaseController:     releaseController,
 		bearerController:      bearerController,
@@ -89,6 +97,11 @@ func (c *ControllerManager) Start(ctx context.Context) error {
 	}
 
 	err = c.bearerController.Start(ctx)
+	if err != nil {
+		return err
+	}
+
+	err = c.chunkScheduler.Start(ctx)
 	if err != nil {
 		return err
 	}

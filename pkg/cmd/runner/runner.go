@@ -26,6 +26,7 @@ import (
 	"github.com/OpenCIDN/cidn/pkg/internal/utils"
 	"github.com/OpenCIDN/cidn/pkg/runner"
 	"github.com/spf13/cobra"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 	"k8s.io/client-go/util/flowcontrol"
@@ -38,16 +39,19 @@ type flagpole struct {
 	InsecureSkipTLSVerify bool
 	Duration              time.Duration
 	UpdateDuration        time.Duration
+	HeartbeatDuration     time.Duration
 	HandlerName           string
 	Concurrency           int
 	LightConcurrency      int
+	Bandwidth             string
 }
 
 func NewRunnerCommand(ctx context.Context) *cobra.Command {
 	flags := &flagpole{
-		UpdateDuration:   1 * time.Second,
-		Concurrency:      3,
-		LightConcurrency: 8,
+		UpdateDuration:    5 * time.Second,
+		HeartbeatDuration: 10 * time.Second,
+		Concurrency:       3,
+		LightConcurrency:  8,
 	}
 	cmd := &cobra.Command{
 		Use:   "runner",
@@ -81,7 +85,15 @@ func NewRunnerCommand(ctx context.Context) *cobra.Command {
 			ident := "runner-" + flags.HandlerName
 			klog.Infof("Starting runner with identity: %s for duration: %v", ident, flags.Duration)
 
-			runner := runner.NewRunner(ident, clientset, flags.UpdateDuration, flags.Concurrency, flags.LightConcurrency)
+			var bandwidth int64
+			if flags.Bandwidth != "" {
+				q, err := resource.ParseQuantity(flags.Bandwidth)
+				if err != nil || q.Sign() < 0 {
+					return fmt.Errorf("invalid --bandwidth %q: want bytes per second, like 100Mi", flags.Bandwidth)
+				}
+				bandwidth = q.Value()
+			}
+			runner := runner.NewRunner(ident, clientset, flags.UpdateDuration, flags.HeartbeatDuration, flags.Concurrency, flags.LightConcurrency, bandwidth)
 
 			err = runner.Start(ctx)
 			if err != nil {
@@ -104,9 +116,11 @@ func NewRunnerCommand(ctx context.Context) *cobra.Command {
 	cmd.Flags().StringVar(&flags.Master, "master", flags.Master, "The address of the Kubernetes API server")
 	cmd.Flags().BoolVar(&flags.InsecureSkipTLSVerify, "insecure-skip-tls-verify", flags.InsecureSkipTLSVerify, "If true, the server's certificate will not be checked for validity. This will make your HTTPS connections insecure")
 	cmd.Flags().DurationVar(&flags.Duration, "duration", flags.Duration, "Duration for which the runner should run (e.g., 5m, 1h). If 0, runs indefinitely until context cancellation")
-	cmd.Flags().DurationVar(&flags.UpdateDuration, "update-duration", flags.UpdateDuration, "Duration between updating chunk statuses")
+	cmd.Flags().DurationVar(&flags.UpdateDuration, "update-duration", flags.UpdateDuration, "Duration between updating the progress of running chunks; the runner heartbeat, not the progress, tells a controller the runner is alive")
+	cmd.Flags().DurationVar(&flags.HeartbeatDuration, "heartbeat-duration", flags.HeartbeatDuration, "Duration between reporting the runner to the apiserver; a controller assigns chunks to runners that report themselves")
 	cmd.Flags().StringVar(&flags.HandlerName, "handler-name", flags.HandlerName, "Name of the chunk handler to use")
 	cmd.Flags().IntVar(&flags.Concurrency, "concurrency", flags.Concurrency, "Number of concurrent chunk processors")
+	cmd.Flags().StringVar(&flags.Bandwidth, "bandwidth", flags.Bandwidth, "Bytes per second the runner can download, like 100Mi or 1G; reported as capacity so a controller stops assigning transfers to a runner already using it. Empty leaves it unknown")
 	cmd.Flags().IntVar(&flags.LightConcurrency, "light-concurrency", flags.LightConcurrency, "Number of concurrent chunks without a destination, such as bearer tokens and HEAD probes, run apart from --concurrency; 0 runs them within --concurrency")
 	return cmd
 }

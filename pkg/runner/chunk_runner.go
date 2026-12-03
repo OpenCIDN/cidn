@@ -30,7 +30,6 @@ import (
 	"os"
 	"reflect"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -41,7 +40,7 @@ import (
 	"github.com/OpenCIDN/cidn/pkg/clientset/versioned"
 	"github.com/OpenCIDN/cidn/pkg/informers/externalversions"
 	informers "github.com/OpenCIDN/cidn/pkg/informers/externalversions/task/v1alpha1"
-	taskv1alpha1 "github.com/OpenCIDN/cidn/pkg/informers/externalversions/task/v1alpha1"
+	"github.com/OpenCIDN/cidn/pkg/internal/schedule"
 	"github.com/OpenCIDN/cidn/pkg/internal/utils"
 	"github.com/OpenCIDN/cidn/pkg/versions"
 	"github.com/wzshiming/ioswmr"
@@ -56,18 +55,20 @@ import (
 var (
 	ErrBearerNotReady = errors.New("bearer is not ready")
 	ErrAuthentication = errors.New("authentication error")
-	ErrNoPendingChunk = fmt.Errorf("no pending chunks available")
 )
 
 var staleResetAfter = 2 * time.Minute
 
 var uploadRetryInterval = 5 * time.Second
 
+// rejectAssignedAfter is how long an assigned chunk waits for a slot before the
+// runner hands it back.
+var rejectAssignedAfter = 10 * time.Second
+
 // ChunkRunner executes Chunk tasks
 type ChunkRunner struct {
 	handlerName    string
 	client         versioned.Interface
-	chunkInformer  informers.ChunkInformer
 	bearerInformer informers.BearerInformer
 	httpClient     *http.Client
 	signal         chan struct{}
@@ -77,8 +78,21 @@ type ChunkRunner struct {
 	// do not wait behind long transfers. Nil means they share concurrencySem.
 	lightSem chan struct{}
 
-	recordMut sync.Mutex
-	record    map[string]struct{}
+	// assignedInformer watches only the chunks whose handler is this runner: the
+	// ones a controller assigned to it, and the ones it runs, as a kubelet watches
+	// only the pods bound to its node.
+	assignedInformer informers.ChunkInformer
+	assignedFactory  externalversions.SharedInformerFactory
+
+	activeMut sync.Mutex
+	active    map[string]struct{}
+
+	// waiting is when each assigned chunk without a slot was first seen.
+	waitingMut sync.Mutex
+	waiting    map[string]time.Time
+
+	// meter measures the transfers with each host for the runner's heartbeat.
+	meter *meter
 }
 
 // NewChunkRunner creates a new Runner instance
@@ -90,45 +104,34 @@ func NewChunkRunner(
 	concurrency int,
 	lightConcurrency int,
 ) *ChunkRunner {
-	chunkInformer := taskv1alpha1.New(sharedInformerFactory, "", func(opt *metav1.ListOptions) {
-		opt.FieldSelector = "status.handlerName=,status.phase=Pending"
-	}).Chunks()
 	r := &ChunkRunner{
 		handlerName:    handlerName,
 		client:         clientset,
-		chunkInformer:  chunkInformer,
 		bearerInformer: sharedInformerFactory.Task().V1alpha1().Bearers(),
 		httpClient:     http.DefaultClient,
 		signal:         make(chan struct{}, 1),
 		updateDuration: updateDuration,
 		concurrencySem: make(chan struct{}, concurrency),
-		record:         map[string]struct{}{},
+		active:         map[string]struct{}{},
+		meter:          newMeter(),
 	}
 	if lightConcurrency > 0 {
 		r.lightSem = make(chan struct{}, lightConcurrency)
 	}
-
-	r.chunkInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
+	r.assignedFactory = externalversions.NewSharedInformerFactoryWithOptions(clientset, 0,
+		externalversions.WithTweakListOptions(func(opt *metav1.ListOptions) {
+			opt.FieldSelector = "status.handlerName=" + handlerName
+		}))
+	r.assignedInformer = r.assignedFactory.Task().V1alpha1().Chunks()
+	r.assignedInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
 			r.enqueueChunk()
 		},
 		UpdateFunc: func(oldObj, newObj interface{}) {
-			chunk, ok := newObj.(*v1alpha1.Chunk)
-			if ok &&
-				chunk.Status.HandlerName == "" &&
-				chunk.Status.Phase == v1alpha1.ChunkPhasePending {
-				r.unmarkRecord(chunk.Name)
-			}
-			r.enqueueChunk()
-		},
-		DeleteFunc: func(obj interface{}) {
-			chunk, ok := obj.(*v1alpha1.Chunk)
-			if ok {
-				r.unmarkRecord(chunk.Name)
-			}
 			r.enqueueChunk()
 		},
 	})
+
 	r.bearerInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
 			r.enqueueChunk()
@@ -141,31 +144,27 @@ func NewChunkRunner(
 	return r
 }
 
-func (r *ChunkRunner) markRecord(name string) bool {
-	r.recordMut.Lock()
-	defer r.recordMut.Unlock()
-
-	if _, exists := r.record[name]; exists {
+func (r *ChunkRunner) markActive(name string) bool {
+	r.activeMut.Lock()
+	defer r.activeMut.Unlock()
+	if _, ok := r.active[name]; ok {
 		return false
 	}
-
-	r.record[name] = struct{}{}
+	r.active[name] = struct{}{}
 	return true
 }
 
-func (r *ChunkRunner) unmarkRecord(name string) {
-	r.recordMut.Lock()
-	defer r.recordMut.Unlock()
-
-	delete(r.record, name)
+func (r *ChunkRunner) unmarkActive(name string) {
+	r.activeMut.Lock()
+	defer r.activeMut.Unlock()
+	delete(r.active, name)
 }
 
-func (r *ChunkRunner) clearRecord() {
-	r.recordMut.Lock()
-	defer r.recordMut.Unlock()
-	if len(r.record) != 0 {
-		r.record = map[string]struct{}{}
-	}
+func (r *ChunkRunner) isActive(name string) bool {
+	r.activeMut.Lock()
+	defer r.activeMut.Unlock()
+	_, ok := r.active[name]
+	return ok
 }
 
 func (r *ChunkRunner) enqueueChunk() {
@@ -231,11 +230,45 @@ func (r *ChunkRunner) Shutdown(ctx context.Context) error {
 	return r.Release(ctx)
 }
 
-// Run starts the runner
+// Start starts the runner
 func (r *ChunkRunner) Start(ctx context.Context) error {
-	go r.runWorker(ctx)
+	r.assignedFactory.Start(ctx.Done())
+	go func() {
+		if cache.WaitForCacheSync(ctx.Done(), r.assignedInformer.Informer().HasSynced) {
+			r.releaseOrphans(ctx)
+		}
+		r.runWorker(ctx)
+	}()
 
 	return nil
+}
+
+// releaseOrphans returns to the queue the chunks this runner holds as running from
+// before it restarted, instead of leaving them until a controller notices.
+func (r *ChunkRunner) releaseOrphans(ctx context.Context) {
+	chunks, err := r.assignedInformer.Lister().List(labels.Everything())
+	if err != nil {
+		klog.Errorf("failed to list assigned chunks: %v", err)
+		return
+	}
+	for _, chunk := range chunks {
+		if chunk.Status.HandlerName != r.handlerName || r.isActive(chunk.Name) {
+			continue
+		}
+		if chunk.Status.Phase != v1alpha1.ChunkPhaseRunning && chunk.Status.Phase != v1alpha1.ChunkPhaseUnknown {
+			continue
+		}
+		chunk := chunk.DeepCopy()
+		chunk.Status.HandlerName = ""
+		chunk.Status.Phase = v1alpha1.ChunkPhasePending
+		chunk.Status.Conditions = nil
+		_, err := r.client.TaskV1alpha1().Chunks().UpdateStatus(ctx, chunk, metav1.UpdateOptions{})
+		if err != nil {
+			klog.Warningf("Failed to release orphaned chunk %s: %v", chunk.Name, err)
+			continue
+		}
+		klog.Infof("Released chunk %s left from before the runner restarted", chunk.Name)
+	}
 }
 
 func (r *ChunkRunner) runWorker(ctx context.Context) {
@@ -243,58 +276,126 @@ func (r *ChunkRunner) runWorker(ctx context.Context) {
 	}
 }
 
+// waitSignal waits for a chunk or bearer event, or a while; it returns false once ctx ends.
+func (r *ChunkRunner) waitSignal(ctx context.Context) bool {
+	select {
+	case <-r.signal:
+	case <-time.After(5 * time.Second):
+	case <-ctx.Done():
+		return false
+	}
+	return true
+}
+
+// runChunk processes the chunk, returning when it is done or only waits for its
+// predecessor, which needs no slot.
+func (r *ChunkRunner) runChunk(c *v1alpha1.Chunk) {
+	continues := make(chan struct{})
+	go r.process(continues, c.DeepCopy())
+	continues <- struct{}{}
+	close(continues)
+}
+
+// handleAssigned starts the chunks a controller assigned to this runner, as far as
+// slots are free. Like a kubelet refusing a pod it has no room for, it hands back a
+// chunk that found no slot for rejectAssignedAfter, so the controller assigns it
+// elsewhere; the short wait rides out the moments the controller's count of free
+// slots lags behind.
+func (r *ChunkRunner) handleAssigned(ctx context.Context, cb func(*v1alpha1.Chunk)) int {
+	chunks, err := r.assignedInformer.Lister().List(labels.Everything())
+	if err != nil {
+		klog.Errorf("failed to list assigned chunks: %v", err)
+		return 0
+	}
+	var assigned []*v1alpha1.Chunk
+	for _, chunk := range chunks {
+		if chunk.Status.HandlerName == r.handlerName &&
+			chunk.Status.Phase == v1alpha1.ChunkPhasePending &&
+			!r.isActive(chunk.Name) {
+			assigned = append(assigned, chunk.DeepCopy())
+		}
+	}
+	if len(assigned) == 0 {
+		return 0
+	}
+	schedule.SortPending(assigned, 1)
+
+	now := time.Now()
+	r.waitingMut.Lock()
+	waiting := make(map[string]time.Time, len(assigned))
+	for _, chunk := range assigned {
+		since, ok := r.waiting[chunk.Name]
+		if !ok {
+			since = now
+		}
+		waiting[chunk.Name] = since
+	}
+	r.waiting = waiting
+	r.waitingMut.Unlock()
+
+	acquired := 0
+	for _, chunk := range assigned {
+		sem := r.semFor(chunk)
+		select {
+		case sem <- struct{}{}:
+		default:
+			if now.Sub(waiting[chunk.Name]) >= rejectAssignedAfter {
+				r.reject(ctx, chunk)
+			}
+			continue
+		}
+		if !r.markActive(chunk.Name) {
+			<-sem
+			continue
+		}
+		chunk.Status.Phase = v1alpha1.ChunkPhaseRunning
+		updated, err := r.client.TaskV1alpha1().Chunks().UpdateStatus(ctx, chunk, metav1.UpdateOptions{})
+		if err != nil || updated.Status.HandlerName != r.handlerName {
+			if err != nil && !apierrors.IsConflict(err) && !apierrors.IsNotFound(err) {
+				klog.Warningf("Failed to start assigned chunk %s: %v", chunk.Name, err)
+			}
+			r.unmarkActive(chunk.Name)
+			<-sem
+			continue
+		}
+		acquired++
+		go func() {
+			defer func() {
+				r.unmarkActive(updated.Name)
+				<-sem
+				r.enqueueChunk()
+			}()
+			cb(updated)
+		}()
+	}
+	if acquired != 0 {
+		klog.Infof("Started %d/%d assigned chunks", acquired, len(assigned))
+	}
+	return acquired
+}
+
+// reject hands an assigned chunk back to the queue.
+func (r *ChunkRunner) reject(ctx context.Context, chunk *v1alpha1.Chunk) {
+	chunk = chunk.DeepCopy()
+	chunk.Status.HandlerName = ""
+	chunk.Status.Phase = v1alpha1.ChunkPhasePending
+	_, err := r.client.TaskV1alpha1().Chunks().UpdateStatus(ctx, chunk, metav1.UpdateOptions{})
+	if err != nil {
+		if !apierrors.IsConflict(err) && !apierrors.IsNotFound(err) {
+			klog.Warningf("Failed to hand back chunk %s: %v", chunk.Name, err)
+		}
+		return
+	}
+	klog.Infof("Handed back chunk %s: no free slot", chunk.Name)
+}
+
 func (r *ChunkRunner) processNextItem(ctx context.Context) bool {
 	if ctx.Err() != nil {
 		return false
 	}
 
-	if r.slotsFull() {
-		select {
-		case <-r.signal:
-		case <-time.After(5 * time.Second):
-		case <-ctx.Done():
-			return false
-		}
-		return true
-	}
-
-	chunks, err := r.getPendingList()
-	if err != nil {
-		klog.Errorf("failed to list pending chunks: %v", err)
-		select {
-		case <-r.signal:
-		case <-time.After(5 * time.Second):
-		case <-ctx.Done():
-			return false
-		}
-		return true
-	}
-
-	stats, err := r.handlePending(context.Background(), chunks, func(c *v1alpha1.Chunk) {
-		continues := make(chan struct{})
-		go r.process(continues, c.DeepCopy())
-		continues <- struct{}{}
-		close(continues)
-
-	})
-	if err != nil {
-		if errors.Is(err, ErrNoPendingChunk) {
-			klog.Infof("No chunk acquired: pending=%d free=%d skipped=%d stale=%d conflicts=%d", stats.pending, stats.free, stats.skipped, stats.stale, stats.conflicts)
-		} else {
-			klog.Errorf("failed to get pending chunk: %v", err)
-		}
-
-		select {
-		case <-r.signal:
-		case <-time.After(5 * time.Second):
-		case <-ctx.Done():
-			return false
-		}
-		return true
-	}
-
-	klog.Infof("Acquired %d/%d chunks: pending=%d conflicts=%d", stats.acquired, stats.free, stats.pending, stats.conflicts)
-	return true
+	r.handleAssigned(context.Background(), r.runChunk)
+	return r.waitSignal(ctx)
 }
 
 // buildRequest constructs an HTTP request from ChunkHTTP configuration
@@ -403,7 +504,6 @@ func (r *ChunkRunner) sourceRequest(ctx context.Context, chunk *v1alpha1.Chunk, 
 				ss.Status.Conditions = nil
 				return ss
 			})
-			r.unmarkRecord(chunk.Name)
 			return nil, 0, false
 		} else if errors.Is(err, ErrAuthentication) {
 			s.handleProcessError("AuthenticationError", err)
@@ -417,7 +517,6 @@ func (r *ChunkRunner) sourceRequest(ctx context.Context, chunk *v1alpha1.Chunk, 
 	if err != nil {
 		retry, err := utils.IsNetworkError(err)
 		if retry {
-			r.unmarkRecord(chunk.Name)
 			s.handleProcessErrorAndRetryable("BuildRequestNetworkError", err)
 		} else {
 			s.handleProcessError("BuildRequestError", err)
@@ -426,40 +525,41 @@ func (r *ChunkRunner) sourceRequest(ctx context.Context, chunk *v1alpha1.Chunk, 
 	}
 
 	srcResp, err := r.httpClient.Do(srcReq)
+	headers := map[string]string{}
+	if srcResp != nil {
+		for k := range srcResp.Header {
+			headers[strings.ToLower(k)] = srcResp.Header.Get(k)
+		}
+		// Recorded before any error, so a 429 or 5xx shows on the chunk too.
+		s.Update(func(ss *v1alpha1.Chunk) *v1alpha1.Chunk {
+			ss.Status.SourceResponse = &v1alpha1.ChunkHTTPResponse{
+				StatusCode: srcResp.StatusCode,
+				Headers:    headers,
+			}
+			return ss
+		})
+		if until, ok := schedule.ThrottledUntil(srcResp.StatusCode, srcResp.Header.Get("Retry-After"), time.Now()); ok {
+			r.meter.throttle(srcReq.URL.Host, v1alpha1.RunnerHostSource, until)
+		}
+	}
 	retry, err := utils.IsHTTPResponseError(srcResp, err)
 	if err != nil {
 		if srcResp != nil && srcResp.Body != nil {
 			srcResp.Body.Close()
 		}
 		if retry {
-			r.unmarkRecord(chunk.Name)
 			s.handleProcessErrorAndRetryable("SourceRequestNetworkError", err)
 		} else {
 			s.handleProcessError("SourceRequestError", err)
 		}
 		return nil, 0, false
 	}
-
-	headers := map[string]string{}
-	for k := range srcResp.Header {
-		headers[strings.ToLower(k)] = srcResp.Header.Get(k)
-	}
-
-	s.Update(func(ss *v1alpha1.Chunk) *v1alpha1.Chunk {
-		ss.Status.SourceResponse = &v1alpha1.ChunkHTTPResponse{
-			StatusCode: srcResp.StatusCode,
-			Headers:    headers,
-		}
-		return ss
-	})
-
 	if chunk.Spec.Source.Response.StatusCode != 0 {
 		if srcResp.StatusCode != chunk.Spec.Source.Response.StatusCode {
 			if srcResp.StatusCode == http.StatusUnauthorized &&
 				srcReq.Header.Get("Authorization") == "" &&
 				chunk.Spec.BearerName != "" {
 				err := fmt.Errorf("unauthorized access to source URL")
-				r.unmarkRecord(chunk.Name)
 				s.handleProcessErrorAndRetryable("Unauthorized", err)
 			} else {
 				err := fmt.Errorf("unexpected status code: got %d, want %d",
@@ -477,7 +577,6 @@ func (r *ChunkRunner) sourceRequest(ctx context.Context, chunk *v1alpha1.Chunk, 
 				srcReq.Header.Get("Authorization") == "" &&
 				chunk.Spec.BearerName != "" {
 				err := fmt.Errorf("unauthorized access to source URL")
-				r.unmarkRecord(chunk.Name)
 				s.handleProcessErrorAndRetryable("Unauthorized", err)
 			} else {
 				err := fmt.Errorf("source returned error status code: %d", srcResp.StatusCode)
@@ -545,13 +644,20 @@ func (r *ChunkRunner) sourceRequest(ctx context.Context, chunk *v1alpha1.Chunk, 
 }
 
 func (r *ChunkRunner) destinationRequest(ctx context.Context, dest *v1alpha1.ChunkHTTP, dr *swmrCount, contentLength int64) (string, bool, error) {
-	destReq, err := r.buildRequest(ctx, dest, dr.NewReader(), contentLength)
+	host := schedule.URLHost(dest.Request.URL)
+	defer r.meter.start(host, v1alpha1.RunnerHostDestination)()
+	destReq, err := r.buildRequest(ctx, dest, r.meter.reader(dr.NewReader(), host, v1alpha1.RunnerHostDestination), contentLength)
 	if err != nil {
 		retry, err := utils.IsNetworkError(err)
 		return "", retry, fmt.Errorf("failed to build destination request: %w", err)
 	}
 
 	destResp, err := r.httpClient.Do(destReq)
+	if destResp != nil {
+		if until, ok := schedule.ThrottledUntil(destResp.StatusCode, destResp.Header.Get("Retry-After"), time.Now()); ok {
+			r.meter.throttle(host, v1alpha1.RunnerHostDestination, until)
+		}
+	}
 	retry, err := utils.IsHTTPResponseError(destResp, err)
 	if err != nil {
 		if destResp != nil && destResp.Body != nil {
@@ -596,6 +702,8 @@ func (r *ChunkRunner) process(continues <-chan struct{}, chunk *v1alpha1.Chunk) 
 	}()
 
 	s := newState(chunk)
+	sourceHost := schedule.SourceHost(chunk)
+	defer r.meter.start(sourceHost, v1alpha1.RunnerHostSource)()
 
 	var gsr *readCount
 	var gdrs []*swmrCount
@@ -659,7 +767,7 @@ func (r *ChunkRunner) process(continues <-chan struct{}, chunk *v1alpha1.Chunk) 
 	g, gctx := errgroup.WithContext(ctx)
 	// An upload that fails for good also ends a read the source holds up.
 	context.AfterFunc(gctx, closeBody)
-	sr := newReadCount(ctx, body)
+	sr := newReadCount(ctx, r.meter.reader(body, sourceHost, v1alpha1.RunnerHostSource))
 	var readErr error
 	g.Go(func() error {
 		_, err := io.Copy(swmr, sr)
@@ -754,14 +862,12 @@ func (r *ChunkRunner) process(continues <-chan struct{}, chunk *v1alpha1.Chunk) 
 		if retry, err := utils.IsNetworkError(err); !retry {
 			s.handleProcessError(typ, err)
 		} else {
-			r.unmarkRecord(chunk.Name)
 			s.handleProcessErrorAndRetryable(typ, err)
 		}
 		return
 	}
 
 	if slices.Contains(etags, "") {
-		r.unmarkRecord(chunk.Name)
 		err := fmt.Errorf("destinations failed to return ETag")
 		s.handleProcessErrorAndRetryable("MissingETag", err)
 		return
@@ -1036,277 +1142,12 @@ func updateSha256(sha256 string, sha256Partial []byte, reader io.Reader) (string
 	return sha256, nil, nil
 }
 
-type pendingStats struct {
-	pending, free, acquired, skipped, stale, conflicts int
-}
-
-// isLight reports whether a chunk only asks its source, like a bearer token or a HEAD probe.
-func isLight(chunk *v1alpha1.Chunk) bool {
-	return len(chunk.Spec.Destination) == 0
-}
-
 // semFor returns the semaphore that bounds the chunk's class.
 func (r *ChunkRunner) semFor(chunk *v1alpha1.Chunk) chan struct{} {
-	if r.lightSem != nil && isLight(chunk) {
+	if r.lightSem != nil && schedule.IsLight(chunk) {
 		return r.lightSem
 	}
 	return r.concurrencySem
-}
-
-func (r *ChunkRunner) slotsFull() bool {
-	full := len(r.concurrencySem) >= cap(r.concurrencySem)
-	if r.lightSem != nil {
-		full = full && len(r.lightSem) >= cap(r.lightSem)
-	}
-	return full
-}
-
-func (r *ChunkRunner) handlePending(ctx context.Context, chunks []*v1alpha1.Chunk, cb func(*v1alpha1.Chunk)) (pendingStats, error) {
-	// Free and used slots per semaphore; used counts chunks acquired or in the batch.
-	free := map[chan struct{}]int{r.concurrencySem: cap(r.concurrencySem) - len(r.concurrencySem)}
-	if r.lightSem != nil {
-		free[r.lightSem] = cap(r.lightSem) - len(r.lightSem)
-	}
-	used := map[chan struct{}]int{}
-	stats := pendingStats{pending: len(chunks)}
-	for _, n := range free {
-		stats.free += n
-	}
-	if stats.free <= 0 {
-		return stats, nil
-	}
-	allFull := func() bool {
-		for sem, n := range free {
-			if used[sem] < n {
-				return false
-			}
-		}
-		return true
-	}
-
-	resetBearers := make(map[string]struct{})
-	batch := make([]*v1alpha1.Chunk, 0, stats.free)
-	flush := func() {
-		results := make([]struct {
-			chunk *v1alpha1.Chunk
-			err   error
-		}, len(batch))
-		var wg sync.WaitGroup
-		for index, chunk := range batch {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				chunk.Status.HandlerName = r.handlerName
-				chunk.Status.Phase = v1alpha1.ChunkPhaseRunning
-				results[index].chunk, results[index].err = r.client.TaskV1alpha1().Chunks().UpdateStatus(ctx, chunk, metav1.UpdateOptions{})
-			}()
-		}
-		wg.Wait()
-
-		for index, result := range results {
-			chunk := batch[index]
-			sem := r.semFor(chunk)
-			if result.err != nil {
-				used[sem]--
-				if apierrors.IsConflict(result.err) || apierrors.IsNotFound(result.err) {
-					r.unmarkRecord(chunk.Name)
-					stats.conflicts++
-					continue
-				}
-				klog.Warningf("Failed to acquire chunk %s: %v", chunk.Name, result.err)
-				r.unmarkRecord(chunk.Name)
-				continue
-			}
-
-			updated := result.chunk
-			if updated.Status.HandlerName != r.handlerName {
-				used[sem]--
-				klog.Infof("Chunk %s was acquired by another handler", updated.Name)
-				r.unmarkRecord(updated.Name)
-				continue
-			}
-
-			sem <- struct{}{}
-			stats.acquired++
-			go func() {
-				defer func() {
-					<-sem
-					r.enqueueChunk()
-				}()
-				cb(updated)
-			}()
-		}
-		batch = batch[:0]
-	}
-
-	for _, chunk := range chunks {
-		if allFull() {
-			break
-		}
-		sem := r.semFor(chunk)
-		if used[sem] >= free[sem] {
-			continue
-		}
-
-		if !r.markRecord(chunk.Name) {
-			klog.Infof("Chunk %s is already being processed, skipping", chunk.Name)
-			stats.skipped++
-			continue
-		}
-
-		if chunk.Spec.BearerName != "" {
-			bearer, err := r.bearerInformer.Lister().Get(chunk.Spec.BearerName)
-			if err == nil {
-				if bearer.Status.Phase != v1alpha1.BearerPhaseFailed {
-					if bearer.Status.TokenInfo == nil {
-						klog.Infof("Bearer %s has no token info, skipping chunk %s", bearer.Name, chunk.Name)
-						r.unmarkRecord(chunk.Name)
-						stats.skipped++
-						continue
-					}
-
-					expiresIn := bearer.Status.TokenInfo.ExpiresIn
-					issuedAt := bearer.Status.TokenInfo.IssuedAt.Time
-					if expiresIn > 0 && !issuedAt.IsZero() {
-						since := time.Since(issuedAt)
-						expires := time.Duration(expiresIn) * time.Second
-
-						if since >= expires {
-							if bearer.Status.Phase == v1alpha1.BearerPhaseSucceeded {
-								if _, reset := resetBearers[bearer.Name]; !reset {
-									resetBearers[bearer.Name] = struct{}{}
-									_, err := utils.UpdateResourceStatusWithRetry(ctx, r.client.TaskV1alpha1().Bearers(), bearer, func(bearer *v1alpha1.Bearer) *v1alpha1.Bearer {
-										bearer.Status.HandlerName = ""
-										bearer.Status.Phase = v1alpha1.BearerPhasePending
-										return bearer
-									})
-									if err != nil {
-										klog.Warningf("Failed to update bearer %s status: %v", bearer.Name, err)
-									}
-								}
-							}
-							klog.Infof("Bearer %s token has expired, skipping chunk %s", bearer.Name, chunk.Name)
-							r.unmarkRecord(chunk.Name)
-							stats.skipped++
-							continue
-						}
-					}
-				}
-			}
-		}
-		if chunk.Spec.Sha256PartialPreviousName != "" && chunk.Spec.Sha256PartialPreviousName != "-" {
-			pchunk, err := r.chunkInformer.Lister().Get(chunk.Spec.Sha256PartialPreviousName)
-			if err != nil {
-				if !apierrors.IsNotFound(err) {
-					klog.Warningf("Failed to get partial chunk %s: %v", chunk.Spec.Sha256PartialPreviousName, err)
-					r.unmarkRecord(chunk.Name)
-					stats.skipped++
-					continue
-				}
-
-			} else if pchunk.Status.Phase == v1alpha1.ChunkPhasePending {
-				klog.Infof("Partial chunk %s is still pending, skipping chunk %s", chunk.Spec.Sha256PartialPreviousName, chunk.Name)
-				r.unmarkRecord(chunk.Name)
-				stats.skipped++
-				continue
-			}
-		}
-
-		latest, err := r.chunkInformer.Lister().Get(chunk.Name)
-		if err != nil || latest.Status.HandlerName != "" || latest.Status.Phase != v1alpha1.ChunkPhasePending {
-			r.unmarkRecord(chunk.Name)
-			stats.stale++
-			continue
-		}
-
-		batch = append(batch, latest.DeepCopy())
-		used[sem]++
-		if allFull() {
-			flush()
-		}
-	}
-	if len(batch) != 0 {
-		flush()
-	}
-
-	if stats.acquired == 0 {
-		r.clearRecord()
-		return stats, ErrNoPendingChunk
-	}
-
-	return stats, nil
-}
-
-// pendingShuffleWindow bounds how far getPendingList moves a chunk from its
-// oldest-first position. A small window spreads runners over the head of the
-// queue without letting new chunks overtake old ones, so a blob's parts still
-// run roughly in order and blobs finish one after another.
-var pendingShuffleWindow = 32
-
-// chunkQueueTime is when a chunk joined the pending queue: its last completion
-// for a retried chunk, else its creation.
-func chunkQueueTime(chunk *v1alpha1.Chunk) time.Time {
-	if chunk.Status.CompletionTime != nil {
-		return chunk.Status.CompletionTime.Time
-	}
-	return chunk.CreationTimestamp.Time
-}
-
-// getPendingList returns pending Chunks by priority descending, retry ascending and
-// oldest first, shuffled only within small windows of each tier.
-func (r *ChunkRunner) getPendingList() ([]*v1alpha1.Chunk, error) {
-	chunks, err := r.chunkInformer.Lister().List(labels.Everything())
-	if err != nil {
-		return nil, err
-	}
-
-	if len(chunks) == 0 {
-		return nil, nil
-	}
-
-	var pendingChunks []*v1alpha1.Chunk
-
-	// Filter for Pending state
-	for _, chunk := range chunks {
-		if chunk.Status.HandlerName == "" && chunk.Status.Phase == v1alpha1.ChunkPhasePending {
-			pendingChunks = append(pendingChunks, chunk.DeepCopy())
-		}
-	}
-
-	sort.Slice(pendingChunks, func(i, j int) bool {
-		a := pendingChunks[i]
-		b := pendingChunks[j]
-		if a.Spec.Priority != b.Spec.Priority {
-			return a.Spec.Priority > b.Spec.Priority
-		}
-		if a.Status.Retry != b.Status.Retry {
-			return a.Status.Retry < b.Status.Retry
-		}
-		atime, btime := chunkQueueTime(a), chunkQueueTime(b)
-		if !atime.Equal(btime) {
-			return atime.Before(btime)
-		}
-		return a.Name < b.Name
-	})
-
-	window := max(pendingShuffleWindow, 1)
-	for start := 0; start < len(pendingChunks); {
-		end := start + 1
-		for end < len(pendingChunks) &&
-			pendingChunks[end].Spec.Priority == pendingChunks[start].Spec.Priority &&
-			pendingChunks[end].Status.Retry == pendingChunks[start].Status.Retry {
-			end++
-		}
-		for from := start; from < end; from += window {
-			part := pendingChunks[from:min(from+window, end)]
-			rand.Shuffle(len(part), func(left, right int) {
-				part[left], part[right] = part[right], part[left]
-			})
-		}
-		start = end
-	}
-
-	return pendingChunks, nil
 }
 
 type hashEncoding interface {

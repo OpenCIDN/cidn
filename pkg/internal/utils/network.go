@@ -58,7 +58,7 @@ func IsHTTPResponseError(resp *http.Response, err error) (bool, error) {
 	case resp.StatusCode >= http.StatusInternalServerError:
 		return true, fmt.Errorf("server error (status %d)", resp.StatusCode)
 	case resp.StatusCode == http.StatusTooManyRequests:
-		return true, fmt.Errorf("rate limited (status %d)", resp.StatusCode)
+		return true, errors.New(RateLimitedMessage)
 	default:
 		return false, nil
 	}
@@ -69,3 +69,6 @@ func isNetError(err error) bool {
 	var netErr net.Error
 	return errors.As(err, &netErr)
 }
+
+// RateLimitedMessage is the error, and so the chunk condition message, of a 429 response.
+const RateLimitedMessage = "rate limited (status 429)"

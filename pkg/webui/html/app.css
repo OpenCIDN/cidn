@@ -220,6 +220,33 @@ body[data-view="items"] .only-groups {
     color: var(--accent);
 }
 
+.rphase {
+    margin-left: 0.4rem;
+    padding: 0 0.4rem;
+    border-radius: 0.6rem;
+    font-size: 0.7rem;
+    border: 1px solid var(--c-succeeded);
+    color: var(--c-succeeded);
+}
+
+.runner-panel .rphase.rthrottled,
+.runner-panel tr[data-phase="Cordoned"] .rphase,
+.runner-panel tr[data-phase="Draining"] .rphase {
+    border-color: var(--c-pending);
+    color: var(--c-pending);
+}
+
+.runner-panel tr[data-phase="Unknown"] .rphase,
+.runner-lost,
+.runners .runner-lost b {
+    border-color: var(--c-failed);
+    color: var(--c-failed);
+}
+
+.runner-panel tr[data-phase="Unknown"] .rname > span:first-child {
+    opacity: 0.6;
+}
+
 .rbar {
     height: 3px;
     background: var(--c-speed);

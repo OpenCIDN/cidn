@@ -29,9 +29,21 @@ const (
 	chunkByBlobIndex = "chunkByBlob"
 	// chunkByBearerIndex indexes chunks by spec.bearerName.
 	chunkByBearerIndex = "chunkByBearer"
+	// chunkByHandlerIndex indexes chunks by status.handlerName.
+	chunkByHandlerIndex = "chunkByHandler"
 )
 
 var chunkIndexers = cache.Indexers{
+	chunkByHandlerIndex: func(obj interface{}) ([]string, error) {
+		chunk, ok := obj.(*v1alpha1.Chunk)
+		if !ok {
+			return nil, nil
+		}
+		if name := chunk.Status.HandlerName; name != "" {
+			return []string{name}, nil
+		}
+		return nil, nil
+	},
 	chunkByBlobIndex: func(obj interface{}) ([]string, error) {
 		chunk, ok := obj.(*v1alpha1.Chunk)
 		if !ok {

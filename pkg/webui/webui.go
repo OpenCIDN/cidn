@@ -180,8 +180,28 @@ func (h *hub) start() *run {
 		r.store.ObserveChunk(chunk.Name, &st)
 	}))
 
+	// The runner panel reads the Runner objects. They are not waited for: an
+	// apiserver older than the Runner resource leaves the panel to chunk throughput.
+	runnerInformer := informers.NewRunnerInformer(h.client, 0, cache.Indexers{})
+	_ = runnerInformer.SetTransform(trimRunner)
+	_, _ = runnerInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
+		AddFunc: func(obj any) {
+			r.store.observeRunnerObject(obj, false)
+		},
+		UpdateFunc: func(_, newObj any) {
+			r.store.observeRunnerObject(newObj, false)
+		},
+		DeleteFunc: func(obj any) {
+			if tombstone, ok := obj.(cache.DeletedFinalStateUnknown); ok {
+				obj = tombstone.Obj
+			}
+			r.store.observeRunnerObject(obj, true)
+		},
+	})
+
 	go blobInformer.RunWithContext(ctx)
 	go chunkInformer.RunWithContext(ctx)
+	go runnerInformer.RunWithContext(ctx)
 	go func() {
 		if cache.WaitForCacheSync(ctx.Done(), blobInformer.HasSynced, chunkInformer.HasSynced) {
 			close(r.synced)
@@ -306,6 +326,44 @@ func trimBlob(obj any) (any, error) {
 		Conditions:      blob.Status.Conditions,
 	}
 	return out, nil
+}
+
+// trimRunner strips a Runner down to the fields the WebUI reads before it enters the informer cache.
+func trimRunner(obj any) (any, error) {
+	runner, ok := obj.(*v1alpha1.Runner)
+	if !ok {
+		return obj, nil
+	}
+	return &v1alpha1.Runner{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            runner.Name,
+			UID:             runner.UID,
+			ResourceVersion: runner.ResourceVersion,
+		},
+		Spec: runner.Spec,
+		Status: v1alpha1.RunnerStatus{
+			Phase:         runner.Status.Phase,
+			Version:       runner.Status.Version,
+			Capacity:      runner.Status.Capacity,
+			HeartbeatTime: runner.Status.HeartbeatTime,
+			Throughput:    runner.Status.Throughput,
+			Hosts:         runner.Status.Hosts,
+		},
+	}, nil
+}
+
+// observeRunnerObject feeds a Runner informer event into the Store.
+func (s *Store) observeRunnerObject(obj any, deleted bool) {
+	runner, ok := obj.(*v1alpha1.Runner)
+	if !ok {
+		return
+	}
+	if deleted {
+		s.ObserveRunner(runner.Name, nil)
+		return
+	}
+	info := runnerInfoOf(runner)
+	s.ObserveRunner(runner.Name, &info)
 }
 
 // trimChunk strips a Chunk down to the fields the WebUI reads before it enters the informer cache.

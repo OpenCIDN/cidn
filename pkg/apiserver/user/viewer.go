@@ -40,7 +40,7 @@ func (viewerAuthorizer) Authorize(ctx context.Context, a authorizer.Attributes) 
 	}
 
 	switch a.GetResource() {
-	case "blobs", "chunks":
+	case "blobs", "chunks", "runners":
 		if a.IsReadOnly() {
 			return authorizer.DecisionAllow, "", nil
 		}

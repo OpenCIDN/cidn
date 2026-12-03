@@ -31,6 +31,7 @@ import (
 	"github.com/OpenCIDN/cidn/pkg/registry/task/blob"
 	"github.com/OpenCIDN/cidn/pkg/registry/task/chunk"
 	"github.com/OpenCIDN/cidn/pkg/registry/task/multipart"
+	"github.com/OpenCIDN/cidn/pkg/registry/task/runner"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -151,6 +152,11 @@ func (c CompletedConfig) New() (*genericapiserver.GenericAPIServer, error) {
 		return nil, err
 	}
 
+	runnerStorage, runnerStatusStorage, err := runner.NewREST(Scheme, c.GenericConfig.RESTOptionsGetter)
+	if err != nil {
+		return nil, err
+	}
+
 	apiGroupInfo.VersionedResourcesStorageMap["v1alpha1"] = map[string]rest.Storage{
 		"chunks":         chunkStorage,
 		"chunks/status":  chunkStatusStorage,
@@ -158,6 +164,8 @@ func (c CompletedConfig) New() (*genericapiserver.GenericAPIServer, error) {
 		"blobs/status":   blobStatusStorage,
 		"bearers":        bearerStorage,
 		"bearers/status": bearerStatusStorage,
+		"runners":        runnerStorage,
+		"runners/status": runnerStatusStorage,
 		"multiparts":     multipartStorage,
 	}
 

@@ -59,6 +59,8 @@ func newTestInformers(t *testing.T, objects ...runtime.Object) (*fake.Clientset,
 			indexer = informers.Multiparts().Informer().GetIndexer()
 		case *v1alpha1.Bearer:
 			indexer = informers.Bearers().Informer().GetIndexer()
+		case *v1alpha1.Runner:
+			indexer = informers.Runners().Informer().GetIndexer()
 		}
 		if err := indexer.Add(obj); err != nil {
 			t.Fatal(err)

@@ -66,11 +66,98 @@ type runnerStat struct {
 	speed   float64 // bytes per second, smoothed
 }
 
-// RunnerFacet is the throughput of one runner as reported to clients.
+// runnerInfo is what the Store remembers of a Runner object.
+type runnerInfo struct {
+	phase         v1alpha1.RunnerPhase
+	unschedulable bool
+	capacity      int64
+	lightCapacity int64
+	version       string
+	heartbeat     time.Time
+	bandwidth     int64
+	throughput    v1alpha1.RunnerThroughput
+	hosts         []RunnerHostFacet
+}
+
+// maxRunnerHosts bounds the hosts of each runner sent to clients.
+const maxRunnerHosts = 8
+
+// RunnerHostFacet is what a runner does with one host, as reported to clients.
+type RunnerHostFacet struct {
+	Host      string `json:"host"`
+	Upload    bool   `json:"upload,omitempty"`
+	Speed     int64  `json:"speed,omitempty"`
+	Running   int64  `json:"running,omitempty"`
+	Throttled int64  `json:"throttled,omitempty"` // until, in Unix milliseconds
+}
+
+func runnerInfoOf(runner *v1alpha1.Runner) runnerInfo {
+	return runnerInfo{
+		phase:         runner.Status.Phase,
+		unschedulable: runner.Spec.Unschedulable,
+		capacity:      runner.Status.Capacity[v1alpha1.RunnerCapacityChunks],
+		lightCapacity: runner.Status.Capacity[v1alpha1.RunnerCapacityLightChunks],
+		version:       runner.Status.Version,
+		heartbeat:     runner.Status.HeartbeatTime.Time,
+		bandwidth:     runner.Status.Capacity[v1alpha1.RunnerCapacityBandwidth],
+		throughput:    runner.Status.Throughput,
+		hosts:         hostFacets(runner.Status.Hosts),
+	}
+}
+
+func hostFacets(hosts []v1alpha1.RunnerHostStatus) []RunnerHostFacet {
+	if len(hosts) == 0 {
+		return nil
+	}
+	out := make([]RunnerHostFacet, 0, min(len(hosts), maxRunnerHosts))
+	for _, h := range hosts[:min(len(hosts), maxRunnerHosts)] {
+		f := RunnerHostFacet{
+			Host:    h.Host,
+			Upload:  h.Direction == v1alpha1.RunnerHostDestination,
+			Speed:   h.Throughput,
+			Running: h.Running,
+		}
+		if h.ThrottledUntil != nil {
+			f.Throttled = h.ThrottledUntil.UnixMilli()
+		}
+		out = append(out, f)
+	}
+	return out
+}
+
+// RunnerFacet is one runner as reported to clients: its Runner object, if it
+// reports one, and its throughput measured from the chunks it holds.
+// Runners too old to report themselves have no Phase.
 type RunnerFacet struct {
-	Name    string `json:"name"`
-	Running int    `json:"running"`
-	Speed   int64  `json:"speed"`
+	Name          string `json:"name"`
+	Phase         string `json:"phase,omitempty"`
+	Unschedulable bool   `json:"unschedulable,omitempty"`
+	Capacity      int64  `json:"capacity,omitempty"`
+	LightCapacity int64  `json:"lightCapacity,omitempty"`
+	Version       string `json:"version,omitempty"`
+	// Heartbeat is the last heartbeat in Unix milliseconds.
+	Heartbeat int64 `json:"heartbeat,omitempty"`
+	// Bandwidth is the bytes per second the runner can download, if it says.
+	Bandwidth int64 `json:"bandwidth,omitempty"`
+	// Upload is the bytes per second the runner reports uploading.
+	Upload  int64             `json:"upload,omitempty"`
+	Hosts   []RunnerHostFacet `json:"hosts,omitempty"`
+	Running int               `json:"running"`
+	// Speed is the download speed the runner reports, else the one measured from its chunks.
+	Speed int64 `json:"speed"`
+}
+
+// ObserveRunner records a Runner object; info is nil when it was deleted.
+// s.mu must not be held.
+func (s *Store) ObserveRunner(name string, info *runnerInfo) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if info == nil {
+		delete(s.runnerInfos, name)
+	} else {
+		s.runnerInfos[name] = *info
+	}
+	s.facetDirty = true
 }
 
 // ObserveChunk records the state of a Chunk; st is nil when it was deleted.
@@ -139,10 +226,38 @@ func (s *Store) tickRunners(now time.Time) {
 	s.facetDirty = true
 }
 
-// runnerFacets returns the runners sorted by name. s.mu must be held.
+// runnerFacets returns the runners, with a Runner object or holding running
+// chunks, sorted by name. s.mu must be held.
 func (s *Store) runnerFacets() []RunnerFacet {
-	out := make([]RunnerFacet, 0, len(s.runners))
+	out := make([]RunnerFacet, 0, max(len(s.runners), len(s.runnerInfos)))
+	for name, info := range s.runnerInfos {
+		f := RunnerFacet{
+			Name:          name,
+			Phase:         string(info.phase),
+			Unschedulable: info.unschedulable,
+			Capacity:      info.capacity,
+			LightCapacity: info.lightCapacity,
+			Version:       info.version,
+			Bandwidth:     info.bandwidth,
+			Upload:        info.throughput.Egress,
+			Hosts:         info.hosts,
+		}
+		if !info.heartbeat.IsZero() {
+			f.Heartbeat = info.heartbeat.UnixMilli()
+		}
+		if r := s.runners[name]; r != nil {
+			f.Running = max(r.running, 0)
+			f.Speed = int64(r.speed)
+		}
+		if info.throughput.Ingress > 0 || info.throughput.Egress > 0 {
+			f.Speed = info.throughput.Ingress
+		}
+		out = append(out, f)
+	}
 	for name, r := range s.runners {
+		if _, ok := s.runnerInfos[name]; ok {
+			continue
+		}
 		out = append(out, RunnerFacet{Name: name, Running: max(r.running, 0), Speed: int64(r.speed)})
 	}
 	slices.SortFunc(out, func(a, b RunnerFacet) int { return cmp.Compare(a.Name, b.Name) })
