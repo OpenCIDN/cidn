@@ -151,7 +151,8 @@ func CheckPredecessor(chunk *v1alpha1.Chunk, chunkLister listers.ChunkLister) Pr
 	return PredecessorReady
 }
 
-// RunnerTimeout is how long a runner counts as alive after its last heartbeat.
+// RunnerTimeout is how long a runner counts as alive after a controller last saw
+// its heartbeat change.
 var RunnerTimeout = 40 * time.Second
 
 // Capacity returns how many chunks with and without a destination the runner
@@ -165,11 +166,6 @@ func Capacity(runner *v1alpha1.Runner) (chunks, light int64, shared bool) {
 // Bandwidth returns the bytes per second the runner can download, or 0 if unknown.
 func Bandwidth(runner *v1alpha1.Runner) int64 {
 	return runner.Status.Capacity[v1alpha1.RunnerCapacityBandwidth]
-}
-
-// RunnerAlive reports whether the runner sent a heartbeat recently.
-func RunnerAlive(runner *v1alpha1.Runner, now time.Time) bool {
-	return now.Sub(runner.Status.HeartbeatTime.Time) <= RunnerTimeout
 }
 
 // HoldsSlot reports whether a chunk assigned to a runner takes one of its slots.

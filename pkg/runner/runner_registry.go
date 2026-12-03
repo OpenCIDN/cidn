@@ -110,9 +110,14 @@ func (g *registry) heartbeat(ctx context.Context, phase v1alpha1.RunnerPhase) er
 	if current == nil {
 		got, err := runners.Get(ctx, g.name, metav1.GetOptions{})
 		if apierrors.IsNotFound(err) {
-			got, err = runners.Create(ctx, &v1alpha1.Runner{
-				ObjectMeta: metav1.ObjectMeta{Name: g.name},
-			}, metav1.CreateOptions{})
+			// Created with its status, so the Runner never shows without a heartbeat.
+			created := &v1alpha1.Runner{ObjectMeta: metav1.ObjectMeta{Name: g.name}}
+			g.report(created, phase)
+			got, err = runners.Create(ctx, created, metav1.CreateOptions{})
+			if err == nil {
+				g.current = got
+				return nil
+			}
 		}
 		if err != nil {
 			return err
@@ -121,15 +126,7 @@ func (g *registry) heartbeat(ctx context.Context, phase v1alpha1.RunnerPhase) er
 	}
 
 	update := current.DeepCopy()
-	update.Status.Phase = phase
-	update.Status.Version = versions.DefaultUserAgent()
-	update.Status.Capacity = g.capacity
-	update.Status.HeartbeatTime = metav1.Now()
-	update.Status.Throughput = g.throughput
-	update.Status.Hosts = g.hosts
-	update.Status.Conditions = slices.DeleteFunc(update.Status.Conditions, func(c v1alpha1.Condition) bool {
-		return c.Type == v1alpha1.RunnerConditionNotResponding
-	})
+	g.report(update, phase)
 	got, err := runners.UpdateStatus(ctx, update, metav1.UpdateOptions{})
 	if err != nil {
 		g.forget(err)
@@ -137,6 +134,19 @@ func (g *registry) heartbeat(ctx context.Context, phase v1alpha1.RunnerPhase) er
 	}
 	g.current = got
 	return nil
+}
+
+// report fills in the status a heartbeat reports.
+func (g *registry) report(runner *v1alpha1.Runner, phase v1alpha1.RunnerPhase) {
+	runner.Status.Phase = phase
+	runner.Status.Version = versions.DefaultUserAgent()
+	runner.Status.Capacity = g.capacity
+	runner.Status.HeartbeatTime = metav1.Now()
+	runner.Status.Throughput = g.throughput
+	runner.Status.Hosts = g.hosts
+	runner.Status.Conditions = slices.DeleteFunc(runner.Status.Conditions, func(c v1alpha1.Condition) bool {
+		return c.Type == v1alpha1.RunnerConditionNotResponding
+	})
 }
 
 // forget drops the cached object after a conflict or deletion, so the next beat reads it again.

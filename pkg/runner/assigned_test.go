@@ -207,6 +207,30 @@ func TestRegistryReportsCapacityAndHeartbeat(t *testing.T) {
 	}
 }
 
+// A Runner without a heartbeat would look like one that stopped reporting.
+func TestRegistryCreatesTheRunnerWithItsStatus(t *testing.T) {
+	client := fake.NewSimpleClientset()
+	g := newRegistry("runner-test", client, time.Second, 3, 0)
+	g.beat(context.Background())
+
+	var created *v1alpha1.Runner
+	for _, action := range client.Actions() {
+		if create, ok := action.(clienttesting.CreateAction); ok {
+			created, _ = create.GetObject().(*v1alpha1.Runner)
+		}
+	}
+	if created == nil {
+		t.Fatal("runner not created")
+	}
+	if created.Status.HeartbeatTime.IsZero() || created.Status.Phase != v1alpha1.RunnerPhaseReady ||
+		created.Status.Capacity[v1alpha1.RunnerCapacityChunks] != 3 {
+		t.Errorf("created with status %+v, want a heartbeat, Ready and its capacity", created.Status)
+	}
+	if g.current == nil {
+		t.Error("created runner not kept for the next heartbeat")
+	}
+}
+
 func TestRegistryHeartbeatBringsAnUnknownRunnerBack(t *testing.T) {
 	client := fake.NewSimpleClientset()
 	g := newRegistry("runner-test", client, time.Second, 1, 0)

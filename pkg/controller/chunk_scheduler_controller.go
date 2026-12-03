@@ -32,6 +32,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
 )
@@ -45,7 +46,7 @@ var (
 	schedulerShuffleWindow = 32
 	// assignTimeout is how long a chunk stays assigned to a runner that does not start it.
 	assignTimeout = time.Minute
-	// runnerGCAfter is how long after its last heartbeat a Runner object is deleted.
+	// runnerGCAfter is how long after its last heartbeat was seen a Runner object is deleted.
 	runnerGCAfter = 2 * time.Hour
 	// schedulerAssignConcurrency bounds the assignments written at once.
 	schedulerAssignConcurrency = 16
@@ -74,6 +75,47 @@ type ChunkSchedulerController struct {
 	assignedAt map[string]assignment
 	// stats is what the scheduler measured of each runner and host.
 	stats *runnerStats
+	// heartbeats is when each runner's heartbeat was last seen to change.
+	heartbeats map[string]heartbeat
+}
+
+// heartbeat is a runner's heartbeat as the scheduler saw it. The scheduler times
+// a runner by its own clock from when the heartbeat changed, as the node lifecycle
+// controller does with leases, instead of comparing its clock with the runner's:
+// status.heartbeatTime is the runner's clock, which may be off.
+type heartbeat struct {
+	uid   types.UID
+	value metav1.Time
+	seen  time.Time
+}
+
+// observeHeartbeats records the runners' heartbeats that changed since the last
+// pass, and forgets the runners that are gone. A runner seen for the first time,
+// as after the controller starts or before the runner's first heartbeat, counts
+// as just heard from.
+func (c *ChunkSchedulerController) observeHeartbeats(runners []*v1alpha1.Runner, now time.Time) {
+	names := make(map[string]struct{}, len(runners))
+	for _, runner := range runners {
+		names[runner.Name] = struct{}{}
+		h, ok := c.heartbeats[runner.Name]
+		if !ok || h.uid != runner.UID || !h.value.Equal(&runner.Status.HeartbeatTime) {
+			c.heartbeats[runner.Name] = heartbeat{uid: runner.UID, value: runner.Status.HeartbeatTime, seen: now}
+		}
+	}
+	for name := range c.heartbeats {
+		if _, ok := names[name]; !ok {
+			delete(c.heartbeats, name)
+		}
+	}
+}
+
+// sinceHeartbeat is how long ago the runner's heartbeat was last seen to change.
+func (c *ChunkSchedulerController) sinceHeartbeat(runner *v1alpha1.Runner, now time.Time) time.Duration {
+	h, ok := c.heartbeats[runner.Name]
+	if !ok {
+		return 0
+	}
+	return now.Sub(h.seen)
 }
 
 type assignment struct {
@@ -96,6 +138,7 @@ func NewChunkSchedulerController(
 		signal:         make(chan struct{}, 1),
 		now:            time.Now,
 		assignedAt:     map[string]assignment{},
+		heartbeats:     map[string]heartbeat{},
 	}
 	c.stats = newRunnerStats(c.now())
 	addChunkIndexers(c.chunkInformer.Informer())
@@ -162,8 +205,8 @@ func (c *ChunkSchedulerController) run(ctx context.Context) {
 type runnerSlots struct {
 	name   string
 	runner *v1alpha1.Runner
-	heavy int64
-	light int64
+	heavy  int64
+	light  int64
 	// shared means chunks without a destination take the same slots as the others.
 	shared bool
 	// saturated means the runner downloads near its bandwidth capacity already.
@@ -203,10 +246,12 @@ func (c *ChunkSchedulerController) reconcile(ctx context.Context) {
 		return
 	}
 
+	c.observeHeartbeats(runners, now)
+
 	var slots []*runnerSlots
 	running := map[hostKey]int{}
 	for _, runner := range runners {
-		if !schedule.RunnerAlive(runner, now) {
+		if c.sinceHeartbeat(runner, now) > schedule.RunnerTimeout {
 			c.releaseRunner(ctx, runner, now)
 			continue
 		}
@@ -336,7 +381,7 @@ func (c *ChunkSchedulerController) releaseRunner(ctx context.Context, runner *v1
 	}
 
 	c.stats.forget(runner.Name)
-	if now.Sub(runner.Status.HeartbeatTime.Time) > runnerGCAfter {
+	if c.sinceHeartbeat(runner, now) > runnerGCAfter {
 		c.deleteRunner(ctx, runner)
 		return
 	}

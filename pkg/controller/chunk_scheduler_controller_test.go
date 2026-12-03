@@ -70,6 +70,12 @@ func newTestScheduler(t *testing.T, objects ...runtime.Object) (*ChunkSchedulerC
 	return c, client
 }
 
+// reconcileAfter runs a scheduling pass with the scheduler's clock d past schedulerTestNow.
+func reconcileAfter(c *ChunkSchedulerController, d time.Duration) {
+	c.now = func() time.Time { return schedulerTestNow.Add(d) }
+	c.reconcile(context.Background())
+}
+
 func getRunner(t *testing.T, client *fake.Clientset, name string) *v1alpha1.Runner {
 	t.Helper()
 	runner, err := client.TaskV1alpha1().Runners().Get(context.Background(), name, metav1.GetOptions{})
@@ -183,12 +189,17 @@ func TestSchedulerSkipsUnschedulableAndDrainingRunners(t *testing.T) {
 
 func TestSchedulerReleasesChunksOfARunnerThatStoppedReporting(t *testing.T) {
 	c, client := newTestScheduler(t,
-		newTestRunnerObject("dead", 2, 0, time.Minute),
+		newTestRunnerObject("dead", 2, 0, 0),
 		withHandler(newTestPendingChunk("running", 0, false), "dead", v1alpha1.ChunkPhaseRunning),
 		withHandler(newTestPendingChunk("assigned", 0, false), "dead", v1alpha1.ChunkPhasePending),
 		withHandler(newTestPendingChunk("done", 0, false), "dead", v1alpha1.ChunkPhaseSucceeded),
 	)
 	c.reconcile(context.Background())
+	if got := getChunk(t, client, "running").Status.HandlerName; got != "dead" {
+		t.Fatalf("released too early: handler %q", got)
+	}
+	// The heartbeat has not changed for longer than the timeout.
+	reconcileAfter(c, time.Minute)
 
 	for _, name := range []string{"running", "assigned"} {
 		got := getChunk(t, client, name)
@@ -214,8 +225,57 @@ func TestSchedulerLeavesAliveRunnersReady(t *testing.T) {
 		newTestRunnerObject("alive", 1, 0, 10*time.Second),
 	)
 	c.reconcile(context.Background())
+	// Each heartbeat the scheduler sees gives the runner another timeout.
+	for i := 1; i <= 6; i++ {
+		elapsed := time.Duration(i) * 30 * time.Second
+		runner := getRunner(t, client, "alive")
+		runner.Status.HeartbeatTime = metav1.NewTime(schedulerTestNow.Add(elapsed))
+		if err := c.runnerInformer.Informer().GetIndexer().Update(runner); err != nil {
+			t.Fatal(err)
+		}
+		reconcileAfter(c, elapsed)
+	}
 	if got := getRunner(t, client, "alive").Status.Phase; got != v1alpha1.RunnerPhaseReady {
 		t.Errorf("phase = %q, want Ready", got)
+	}
+}
+
+// The heartbeat time is the runner's clock; the scheduler must not compare it with its own.
+func TestSchedulerToleratesRunnerClockSkew(t *testing.T) {
+	for _, skew := range []time.Duration{-time.Hour, time.Hour} {
+		c, client := newTestScheduler(t,
+			newTestRunnerObject("skewed", 2, 0, skew),
+			withHandler(newTestPendingChunk("running", 0, false), "skewed", v1alpha1.ChunkPhaseRunning),
+			newTestPendingChunk("pending", 0, false),
+		)
+		c.reconcile(context.Background())
+		if got := getRunner(t, client, "skewed").Status.Phase; got != v1alpha1.RunnerPhaseReady {
+			t.Errorf("skew %s: phase = %q, want Ready", skew, got)
+		}
+		if got := getChunk(t, client, "running").Status.HandlerName; got != "skewed" {
+			t.Errorf("skew %s: running chunk released", skew)
+		}
+		if got := getChunk(t, client, "pending").Status.HandlerName; got != "skewed" {
+			t.Errorf("skew %s: pending chunk assigned to %q, want skewed", skew, got)
+		}
+
+		// A skewed runner that stops reporting is still noticed.
+		reconcileAfter(c, time.Minute)
+		if got := getRunner(t, client, "skewed").Status.Phase; got != v1alpha1.RunnerPhaseUnknown {
+			t.Errorf("skew %s: phase = %q after a minute of silence, want Unknown", skew, got)
+		}
+	}
+}
+
+// A Runner created without a status has no heartbeat time yet.
+func TestSchedulerKeepsARunnerBeforeItsFirstHeartbeat(t *testing.T) {
+	c, client := newTestScheduler(t,
+		&v1alpha1.Runner{ObjectMeta: metav1.ObjectMeta{Name: "fresh"}},
+	)
+	c.reconcile(context.Background())
+	reconcileAfter(c, 30*time.Second)
+	if got := getRunner(t, client, "fresh").Status.Phase; got == v1alpha1.RunnerPhaseUnknown {
+		t.Errorf("phase = %q before the timeout", got)
 	}
 }
 
@@ -231,15 +291,16 @@ func TestSchedulerDoesNotAssignToUnknownRunners(t *testing.T) {
 
 func TestSchedulerDeletesRunnersGoneForTwoHours(t *testing.T) {
 	c, client := newTestScheduler(t,
-		newTestRunnerObject("gone", 1, 0, 3*time.Hour),
-		newTestRunnerObject("away", 1, 0, time.Hour),
+		newTestRunnerObject("gone", 1, 0, 0),
 	)
 	c.reconcile(context.Background())
+	reconcileAfter(c, time.Hour)
+	getRunner(t, client, "gone")
 
+	reconcileAfter(c, 3*time.Hour)
 	if _, err := client.TaskV1alpha1().Runners().Get(context.Background(), "gone", metav1.GetOptions{}); err == nil {
 		t.Error("runner offline for 3h was not deleted")
 	}
-	getRunner(t, client, "away")
 }
 
 func TestSchedulerTakesBackAssignmentsNotStarted(t *testing.T) {
