@@ -20,8 +20,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/rand"
+	"reflect"
 	"testing"
 	"time"
+
+	"github.com/OpenCIDN/cidn/pkg/apis/task/v1alpha1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 // referenceAggregate is the former full-scan group aggregation, kept to check the incremental one.
@@ -322,5 +326,61 @@ func BenchmarkStoreUpdateLargeGroup(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		s.Upsert(&Entry{ID: fmt.Sprintf("chunk:%d", i%n), Kind: KindChunk, Name: fmt.Sprint(i % n), Group: "big", Phase: PhaseRunning, Total: 100, Progress: int64(i%99 + 1)})
+	}
+}
+
+func TestRunnerFacetsFromRunnerObjects(t *testing.T) {
+	s := NewStore()
+	now := time.Unix(1000, 0)
+	s.now = func() time.Time { return now }
+	s.lastTick = now
+
+	beat := time.UnixMilli(990_000)
+	runner := func(name string, phase v1alpha1.RunnerPhase, capacity map[string]int64) *v1alpha1.Runner {
+		return &v1alpha1.Runner{
+			ObjectMeta: metav1.ObjectMeta{Name: name},
+			Status:     v1alpha1.RunnerStatus{Phase: phase, Capacity: capacity},
+		}
+	}
+	idle := runner("idle", v1alpha1.RunnerPhaseReady, map[string]int64{v1alpha1.RunnerCapacityChunks: 4, v1alpha1.RunnerCapacityLightChunks: 8})
+	idle.Status.Version = "v1"
+	idle.Status.HeartbeatTime = metav1.NewTime(beat)
+	fast := runner("fast", v1alpha1.RunnerPhaseReady, map[string]int64{v1alpha1.RunnerCapacityBandwidth: 5000})
+	fast.Status.Throughput = v1alpha1.RunnerThroughput{Ingress: 3000, Egress: 2000}
+	fast.Status.Hosts = []v1alpha1.RunnerHostStatus{{Host: "src.example", Direction: v1alpha1.RunnerHostSource, Throughput: 3000}}
+	lost := runner("lost", v1alpha1.RunnerPhaseUnknown, map[string]int64{v1alpha1.RunnerCapacityChunks: 2})
+	lost.Spec.Unschedulable = true
+	lost.Status.HeartbeatTime = metav1.NewTime(beat)
+	for _, r := range []*v1alpha1.Runner{idle, fast, lost} {
+		s.ObserveRunner(r.Name, r)
+	}
+	// A runner too old to report itself shows up from the chunks it holds.
+	s.ObserveChunk("c1", &chunkState{handler: "legacy", running: true})
+	s.ObserveChunk("c2", &chunkState{handler: "idle", running: true})
+	now = now.Add(time.Second)
+	s.Flush()
+
+	want := []RunnerFacet{
+		{Name: "fast", Phase: "Ready", Bandwidth: 5000, Upload: 2000, Hosts: []RunnerHostFacet{{Host: "src.example", Speed: 3000}}, Speed: 3000},
+		{Name: "idle", Phase: "Ready", Capacity: 4, LightCapacity: 8, Version: "v1", Heartbeat: 990_000, Running: 1},
+		{Name: "legacy", Running: 1},
+		{Name: "lost", Phase: "Unknown", Unschedulable: true, Capacity: 2, Heartbeat: 990_000},
+	}
+	if got := s.runnerFacets(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("runners = %+v, want %+v", got, want)
+	}
+
+	// Idle runners with a Runner object stay listed; a deleted one goes.
+	s.ObserveChunk("c1", nil)
+	s.ObserveChunk("c2", nil)
+	s.ObserveRunner("lost", nil)
+	s.ObserveRunner("fast", nil)
+	for i := 0; i < 20; i++ {
+		now = now.Add(time.Second)
+		s.Flush()
+	}
+	got := s.runnerFacets()
+	if len(got) != 1 || got[0].Name != "idle" || got[0].Running != 0 {
+		t.Fatalf("runners = %+v, want only idle", got)
 	}
 }

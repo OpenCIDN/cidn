@@ -24,17 +24,20 @@ import (
 	"github.com/wzshiming/ioswmr"
 )
 
-// readCount tracks the number of bytes read through an io.Reader
+// readCount tracks the number of bytes read through an io.Reader, for the
+// chunk's progress, and counts them into the meter of the host they come from
+// or go to, for the runner's heartbeat.
 type readCount struct {
 	ctx    context.Context
 	reader io.Reader
+	meter  *hostCounter
 	count  int64
 	mut    sync.RWMutex
 }
 
-// newReadCount returns a new readCount that wraps the given reader
-func newReadCount(ctx context.Context, r io.Reader) *readCount {
-	return &readCount{ctx: ctx, reader: r}
+// newReadCount returns a new readCount that wraps the given reader; meter may be nil.
+func newReadCount(ctx context.Context, r io.Reader, meter *hostCounter) *readCount {
+	return &readCount{ctx: ctx, reader: r, meter: meter}
 }
 
 // Read implements io.Reader and tracks bytes read
@@ -47,6 +50,7 @@ func (r *readCount) Read(p []byte) (int, error) {
 	r.mut.Lock()
 	r.count += int64(n)
 	r.mut.Unlock()
+	r.meter.add(int64(n))
 
 	return n, err
 }
@@ -81,9 +85,11 @@ func (r *swmrCount) Count() int64 {
 	return r.rc.Count()
 }
 
-func (r *swmrCount) NewReader() io.Reader {
+// NewReader returns a reader of the content from the start, counted from zero
+// and into meter, which may be nil.
+func (r *swmrCount) NewReader(meter *hostCounter) io.Reader {
 	r.mut.Lock()
 	defer r.mut.Unlock()
-	r.rc = newReadCount(r.ctx, r.swmr.NewReader())
+	r.rc = newReadCount(r.ctx, r.swmr.NewReader(), meter)
 	return r.rc
 }

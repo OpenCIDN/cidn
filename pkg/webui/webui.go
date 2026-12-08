@@ -180,8 +180,33 @@ func (h *hub) start() *run {
 		r.store.ObserveChunk(chunk.Name, &st)
 	}))
 
+	// The runner panel reads the Runner objects. They are not waited for: an
+	// apiserver older than the Runner resource leaves the panel to chunk throughput.
+	runnerInformer := informers.NewRunnerInformer(h.client, 0, cache.Indexers{})
+	_, _ = runnerInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
+		AddFunc: func(obj any) {
+			if runner, ok := obj.(*v1alpha1.Runner); ok {
+				r.store.ObserveRunner(runner.Name, runner)
+			}
+		},
+		UpdateFunc: func(_, newObj any) {
+			if runner, ok := newObj.(*v1alpha1.Runner); ok {
+				r.store.ObserveRunner(runner.Name, runner)
+			}
+		},
+		DeleteFunc: func(obj any) {
+			if tombstone, ok := obj.(cache.DeletedFinalStateUnknown); ok {
+				obj = tombstone.Obj
+			}
+			if runner, ok := obj.(*v1alpha1.Runner); ok {
+				r.store.ObserveRunner(runner.Name, nil)
+			}
+		},
+	})
+
 	go blobInformer.RunWithContext(ctx)
 	go chunkInformer.RunWithContext(ctx)
+	go runnerInformer.RunWithContext(ctx)
 	go func() {
 		if cache.WaitForCacheSync(ctx.Done(), blobInformer.HasSynced, chunkInformer.HasSynced) {
 			close(r.synced)

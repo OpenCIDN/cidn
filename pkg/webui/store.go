@@ -98,6 +98,8 @@ type Store struct {
 	runners   map[string]*runnerStat
 	blobCodes map[string]int
 	lastTick  time.Time
+	// reported holds what each Runner object reports, by name.
+	reported map[string]RunnerFacet
 
 	subs map[*subscriber]struct{}
 	now  func() time.Time
@@ -120,6 +122,7 @@ func NewStore() *Store {
 		chunks:     map[string]chunkState{},
 		runners:    map[string]*runnerStat{},
 		blobCodes:  map[string]int{},
+		reported:   map[string]RunnerFacet{},
 		lastTick:   time.Now(),
 		subs:       map[*subscriber]struct{}{},
 		now:        time.Now,

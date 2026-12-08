@@ -1,0 +1,290 @@
+/*
+Copyright 2026 The OpenCIDN Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"fmt"
+	"strconv"
+	"testing"
+	"time"
+
+	"github.com/OpenCIDN/cidn/pkg/apis/task/v1alpha1"
+	"github.com/OpenCIDN/cidn/pkg/internal/schedule"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+)
+
+func withSource(chunk *v1alpha1.Chunk, url string) *v1alpha1.Chunk {
+	chunk.Spec.Source.Request.URL = url
+	return chunk
+}
+
+func TestRunnerStatsKeepsWhatRunnersReport(t *testing.T) {
+	now := schedulerTestNow
+	s := newRunnerStats()
+	ahead := metav1.NewTime(now.Add(24 * time.Hour))
+	runner := newTestRunnerObject("r1", 4, 0, 0)
+	runner.Status.Hosts = []v1alpha1.RunnerHostStatus{
+		{Host: "registry.example", Direction: v1alpha1.RunnerHostSource, Throughput: 1000},
+		{Host: "idle.example", Direction: v1alpha1.RunnerHostSource, Throughput: 300},
+		{Host: "limited.example", Direction: v1alpha1.RunnerHostSource, ThrottledUntil: &ahead},
+	}
+	s.report(runner, map[string]int{"registry.example": 2}, now)
+
+	// The host's speed is shared by the chunks downloading from it.
+	if got, _, ok := s.perChunk("r1", "registry.example", now); !ok || got != 500 {
+		t.Errorf("per chunk = %v %v, want 500", got, ok)
+	}
+	if _, _, ok := s.perChunk("r1", "idle.example", now); ok {
+		t.Error("speed taken from a host the runner downloads no chunk from")
+	}
+	// A throttle in the runner's clock, far ahead, is bounded.
+	hosts := []string{"limited.example"}
+	if !s.throttled("r1", hosts, now.Add(schedule.ThrottleMax-time.Second)) {
+		t.Error("runner not kept off the host it reports throttled")
+	}
+	if s.throttled("r1", hosts, now.Add(schedule.ThrottleMax+time.Second)) {
+		t.Error("runner kept off the host for longer than ThrottleMax")
+	}
+	if s.throttled("r2", hosts, now) {
+		t.Error("another runner throttled")
+	}
+
+	// The speed outlives the heartbeat that reported it, until it is stale.
+	runner.Status.Hosts = nil
+	s.report(runner, nil, now.Add(time.Minute))
+	if _, _, ok := s.perChunk("r1", "registry.example", now.Add(time.Minute)); !ok {
+		t.Error("speed forgotten once the runner stopped reporting the host")
+	}
+	later := now.Add(estimateTTL + time.Minute)
+	if _, _, ok := s.perChunk("r1", "registry.example", later); ok {
+		t.Error("stale speed still trusted")
+	}
+	s.expire(later)
+	if len(s.hosts) != 0 {
+		t.Errorf("hosts = %v, want all expired", s.hosts)
+	}
+}
+
+func TestSchedulerKeepsThrottledRunnersOffTheHost(t *testing.T) {
+	c, client := newTestScheduler(t,
+		newTestRunnerObject("limited", 4, 0, 0),
+		newTestRunnerObject("free", 1, 0, 0),
+		withSource(newTestPendingChunk("hub-1", 2, false), "https://hub.example/1"),
+		withSource(newTestPendingChunk("hub-2", 1, false), "https://hub.example/2"),
+		withSource(newTestPendingChunk("other", 0, false), "https://other.example/1"),
+	)
+	c.stats.throttle(hostKey{runner: "limited", host: "hub.example"}, schedulerTestNow.Add(time.Minute), schedulerTestNow)
+	syncReconcile(c)
+
+	if got := getChunk(t, client, "hub-1").Status.HandlerName; got != "free" {
+		t.Errorf("hub-1 assigned to %q, want free", got)
+	}
+	if got := getChunk(t, client, "hub-2").Status.HandlerName; got != "" {
+		t.Errorf("hub-2 assigned to %q, want it to wait for a runner not throttled", got)
+	}
+	if got := getChunk(t, client, "other").Status.HandlerName; got != "limited" {
+		t.Errorf("other assigned to %q, want limited", got)
+	}
+}
+
+func TestSchedulerStopsTransfersToARunnerAtItsBandwidth(t *testing.T) {
+	busy := newTestRunnerObject("busy", 4, 4, 0)
+	busy.Status.Capacity[v1alpha1.RunnerCapacityBandwidth] = 1000
+	busy.Status.Throughput.Ingress = 950
+	c, client := newTestScheduler(t,
+		busy,
+		newTestPendingChunk("data", 1, false),
+		newTestPendingChunk("probe", 0, true),
+	)
+	syncReconcile(c)
+
+	if got := getChunk(t, client, "data").Status.HandlerName; got != "" {
+		t.Errorf("data assigned to %q, want it kept off a runner at its bandwidth", got)
+	}
+	if got := getChunk(t, client, "probe").Status.HandlerName; got != "busy" {
+		t.Errorf("probe assigned to %q, want busy: light chunks need no bandwidth", got)
+	}
+}
+
+func TestSchedulerHonorsThrottlesTheRunnerReports(t *testing.T) {
+	until := metav1.NewTime(schedulerTestNow.Add(time.Minute))
+	limited := newTestRunnerObject("limited", 4, 0, 0)
+	limited.Status.Hosts = []v1alpha1.RunnerHostStatus{{Host: "hub.example", Direction: v1alpha1.RunnerHostSource, ThrottledUntil: &until}}
+	c, client := newTestScheduler(t,
+		limited,
+		withSource(newTestPendingChunk("hub", 0, false), "https://hub.example/1"),
+	)
+	syncReconcile(c)
+	if got := getChunk(t, client, "hub").Status.HandlerName; got != "" {
+		t.Errorf("hub assigned to %q, want it kept off the throttled runner", got)
+	}
+}
+
+// measure records that one chunk of the runner got speed from the host.
+func measure(c *ChunkSchedulerController, runner, host string, speed float64) {
+	measureOver(c, runner, host, speed, 1)
+}
+
+// measureOver records the speed each of n chunks of the runner got from the host.
+func measureOver(c *ChunkSchedulerController, runner, host string, speed float64, n int) {
+	st := c.stats.stat(hostKey{runner: runner, host: host})
+	st.perChunk = speed
+	st.perChunkAt = schedulerTestNow
+	st.sharedBy = n
+}
+
+func TestSchedulerGivesTransfersToTheRunnerFastestWithTheirHost(t *testing.T) {
+	c, client := newTestScheduler(t,
+		newTestRunnerObject("slow", 4, 0, 0),
+		newTestRunnerObject("fast", 2, 0, 0),
+		withSource(newTestPendingChunk("hub", 0, false), "https://hub.example/1"),
+	)
+	measure(c, "slow", "hub.example", 100)
+	measure(c, "fast", "hub.example", 1000)
+	syncReconcile(c)
+	if got := getChunk(t, client, "hub").Status.HandlerName; got != "fast" {
+		t.Errorf("hub assigned to %q, want fast", got)
+	}
+}
+
+func TestSchedulerPrefersTheSpeedTheRunnerReports(t *testing.T) {
+	reporting := newTestRunnerObject("reporting", 4, 0, 0)
+	// Of its chunks with the host only one downloads: the others are a light
+	// chunk and a chunk done downloading, which do not share the speed.
+	reporting.Status.Hosts = []v1alpha1.RunnerHostStatus{{Host: "hub.example", Direction: v1alpha1.RunnerHostSource, Throughput: 4000}}
+	uploading := withHandler(withSource(newTestPendingChunk("uploading", 0, false), "https://hub.example/u"), "reporting", v1alpha1.ChunkPhaseRunning)
+	uploading.Spec.Total = 100
+	uploading.Status.SourceProgress = 100
+	c, client := newTestScheduler(t,
+		reporting,
+		newTestRunnerObject("other", 4, 0, 0),
+		withHandler(withSource(newTestPendingChunk("downloading", 0, false), "https://hub.example/d"), "reporting", v1alpha1.ChunkPhaseRunning),
+		uploading,
+		withHandler(withSource(newTestPendingChunk("probe", 0, true), "https://hub.example/p"), "reporting", v1alpha1.ChunkPhaseRunning),
+		withSource(newTestPendingChunk("hub", 0, false), "https://hub.example/1"),
+	)
+	measure(c, "reporting", "hub.example", 10) // from an earlier heartbeat
+	measure(c, "other", "hub.example", 1000)
+	syncReconcile(c)
+	if got := getChunk(t, client, "hub").Status.HandlerName; got != "reporting" {
+		t.Errorf("hub assigned to %q, want reporting: 4000/s for its one download, shared by the two chunks it holds, beats 1000/s", got)
+	}
+}
+
+func TestSchedulerSpreadsTheChunksOfAHostOverRunners(t *testing.T) {
+	objects := []runtime.Object{
+		newTestRunnerObject("big", 8, 0, 0),
+		newTestRunnerObject("small", 2, 0, 0),
+	}
+	for i := 0; i < 4; i++ {
+		objects = append(objects, withSource(newTestPendingChunk(fmt.Sprintf("hub-%d", i), 0, false), "https://hub.example/"+strconv.Itoa(i)))
+	}
+	c, client := newTestScheduler(t, objects...)
+	syncReconcile(c)
+
+	counts := map[string]int{}
+	for i := 0; i < 4; i++ {
+		counts[getChunk(t, client, fmt.Sprintf("hub-%d", i)).Status.HandlerName]++
+	}
+	if counts["big"] != 2 || counts["small"] != 2 {
+		t.Errorf("assignments = %v, want the host's chunks split 2/2", counts)
+	}
+}
+
+func TestSchedulerTriesRunnersWithoutASpeedForTheHost(t *testing.T) {
+	c, client := newTestScheduler(t,
+		newTestRunnerObject("known", 4, 0, 0),
+		newTestRunnerObject("new", 4, 0, 0),
+		withHandler(withSource(newTestPendingChunk("held", 0, false), "https://hub.example/0"), "known", v1alpha1.ChunkPhaseRunning),
+		withSource(newTestPendingChunk("hub", 0, false), "https://hub.example/1"),
+	)
+	measure(c, "known", "hub.example", 1000)
+	syncReconcile(c)
+	if got := getChunk(t, client, "hub").Status.HandlerName; got != "new" {
+		t.Errorf("hub assigned to %q, want new: expected as fast as the average, and idle with the host", got)
+	}
+}
+
+func TestSchedulerStopsFillingARunnerOnceItsBandwidthIsTaken(t *testing.T) {
+	runner := newTestRunnerObject("capped", 4, 0, 0)
+	runner.Status.Capacity[v1alpha1.RunnerCapacityBandwidth] = 1000
+	objects := []runtime.Object{runner}
+	for i := 0; i < 3; i++ {
+		objects = append(objects, withSource(newTestPendingChunk(fmt.Sprintf("hub-%d", i), 0, false), "https://hub.example/"+strconv.Itoa(i)))
+	}
+	c, client := newTestScheduler(t, objects...)
+	measure(c, "capped", "hub.example", 600)
+	syncReconcile(c)
+
+	assigned := 0
+	for i := 0; i < 3; i++ {
+		if getChunk(t, client, fmt.Sprintf("hub-%d", i)).Status.HandlerName != "" {
+			assigned++
+		}
+	}
+	if assigned != 2 {
+		t.Errorf("assigned %d chunks, want 2: the second one already fills the 1000/s bandwidth", assigned)
+	}
+}
+
+// A runner's speed per chunk already counts the chunks it is shared by: a busy
+// fast runner beats an idle slow one. A new chunk gets about 10*10/11 on fast,
+// and 2*1/2 on slow.
+func TestSchedulerDoesNotHoldARunnersLoadAgainstItTwice(t *testing.T) {
+	objects := []runtime.Object{
+		newTestRunnerObject("fast", 12, 0, 0),
+		newTestRunnerObject("slow", 4, 0, 0),
+		withHandler(withSource(newTestPendingChunk("slow-0", 0, false), "https://hub.example/s"), "slow", v1alpha1.ChunkPhaseRunning),
+		withSource(newTestPendingChunk("new", 0, false), "https://hub.example/new"),
+	}
+	for i := 0; i < 10; i++ {
+		objects = append(objects, withHandler(withSource(newTestPendingChunk(fmt.Sprintf("fast-%d", i), 0, false), "https://hub.example/f"), "fast", v1alpha1.ChunkPhaseRunning))
+	}
+	c, client := newTestScheduler(t, objects...)
+	measureOver(c, "fast", "hub.example", 10<<20, 10)
+	measureOver(c, "slow", "hub.example", 2<<20, 1)
+	syncReconcile(c)
+	if got := getChunk(t, client, "new").Status.HandlerName; got != "fast" {
+		t.Errorf("new assigned to %q, want fast", got)
+	}
+}
+
+// The chunks a pass gives a runner share what it was measured at: they make it
+// less attractive to the next chunk of the same host, not more.
+func TestSchedulerSpreadsAPassOverMeasuredRunners(t *testing.T) {
+	c, client := newTestScheduler(t,
+		newTestRunnerObject("a", 8, 0, 0),
+		newTestRunnerObject("b", 8, 0, 0),
+		withHandler(withSource(newTestPendingChunk("a-0", 0, false), "https://hub.example/a"), "a", v1alpha1.ChunkPhaseRunning),
+		withHandler(withSource(newTestPendingChunk("b-0", 0, false), "https://hub.example/b"), "b", v1alpha1.ChunkPhaseRunning),
+		withSource(newTestPendingChunk("new-0", 0, false), "https://hub.example/0"),
+		withSource(newTestPendingChunk("new-1", 0, false), "https://hub.example/1"),
+		withSource(newTestPendingChunk("new-2", 0, false), "https://hub.example/2"),
+		withSource(newTestPendingChunk("new-3", 0, false), "https://hub.example/3"),
+	)
+	measureOver(c, "a", "hub.example", 10<<20, 1)
+	measureOver(c, "b", "hub.example", 8<<20, 1)
+	syncReconcile(c)
+	got := map[string]int{}
+	for i := 0; i < 4; i++ {
+		got[getChunk(t, client, fmt.Sprintf("new-%d", i)).Status.HandlerName]++
+	}
+	if got["a"] != 2 || got["b"] != 2 {
+		t.Errorf("assigned %v, want 2 to each runner", got)
+	}
+}

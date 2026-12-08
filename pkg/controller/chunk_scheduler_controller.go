@@ -1,0 +1,1085 @@
+/*
+Copyright 2026 The OpenCIDN Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"context"
+	"fmt"
+	"maps"
+	"math/rand"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/OpenCIDN/cidn/pkg/apis/task/v1alpha1"
+	"github.com/OpenCIDN/cidn/pkg/clientset/versioned"
+	"github.com/OpenCIDN/cidn/pkg/informers/externalversions"
+	informers "github.com/OpenCIDN/cidn/pkg/informers/externalversions/task/v1alpha1"
+	"github.com/OpenCIDN/cidn/pkg/internal/schedule"
+	"github.com/OpenCIDN/cidn/pkg/internal/utils"
+	"k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/cache"
+	"k8s.io/klog/v2"
+)
+
+var (
+	// schedulerResync is how often the scheduler runs without any event.
+	schedulerResync = 5 * time.Second
+	// schedulerMinInterval spaces scheduling passes when events keep coming.
+	schedulerMinInterval = 200 * time.Millisecond
+	// schedulerShuffleWindow is the window schedule.SortPending shuffles within.
+	schedulerShuffleWindow = 32
+	// schedulerProbeInterval is how often the scheduler asks the apiserver whether it
+	// still answers, and schedulerProbeTimeout how long it waits for the answer.
+	schedulerProbeInterval = 5 * time.Second
+	schedulerProbeTimeout  = 5 * time.Second
+	// schedulerContactGap is how long the scheduler may go without an answer from the
+	// apiserver before it counts as having been cut off. It leaves a runner that
+	// reports every RunnerTimeout/3 at most time to be heard before RunnerTimeout.
+	schedulerContactGap = 15 * time.Second
+	// assumeTTL is how long the scheduler counts an assignment it wrote that its
+	// cache does not show, from when it decided on it. One still being written
+	// counts until the write returns, however long that takes.
+	assumeTTL = 30 * time.Second
+	// assignWriteTimeout bounds the write of one assignment, so an assignment the
+	// apiserver does not answer stops counting against its runner.
+	assignWriteTimeout = 30 * time.Second
+	// assignTimeout is how long a chunk stays assigned to a runner that does not start it.
+	assignTimeout = time.Minute
+	// runnerGCAfter is how long after its last heartbeat was seen a Runner object is deleted.
+	runnerGCAfter = 2 * time.Hour
+	// schedulerAssignConcurrency bounds the assignments written at once.
+	schedulerAssignConcurrency = 16
+	// starvationAge is how long a chunk may wait in the queue before it no longer
+	// waits only for the chunks of higher priority: it also competes, oldest first,
+	// for the share of the assignments starvationShare gives to the starving.
+	starvationAge = 10 * time.Minute
+	// starvationShare is one in how many assignments, counted across passes, goes to
+	// the chunk waiting longest past starvationAge, as long as any does.
+	starvationShare = 4
+	// bandwidthSaturation is the share of its bandwidth capacity past which a
+	// runner gets no more chunks with a destination, whatever its free slots.
+	bandwidthSaturation = 0.9
+)
+
+// ChunkSchedulerController assigns pending chunks to the runners that report
+// themselves, as the scheduler binds pods to the nodes kubelets report: it counts
+// a runner's chunks against its capacity and sets status.handlerName, and the
+// runner watches only the chunks with its name. Several controller managers may
+// assign at once; a resourceVersion conflict decides each chunk. Runners that do
+// not report themselves, as older versions, keep claiming pending chunks on their
+// own, meeting the scheduler the same way.
+type ChunkSchedulerController struct {
+	handlerName    string
+	client         versioned.Interface
+	chunkInformer  informers.ChunkInformer
+	bearerInformer informers.BearerInformer
+	runnerInformer informers.RunnerInformer
+	signal         chan struct{}
+	now            func() time.Time
+
+	// assignedAt is when each chunk was first seen assigned and not yet started.
+	assignedAt map[string]assignment
+	// stats is what the runners reported of each host.
+	stats *runnerStats
+	// heartbeats is when each runner's heartbeat was last seen to change.
+	heartbeats map[string]heartbeat
+	// heard is the runners found reporting themselves when read from the apiserver
+	// after the cache showed them silent, by name, with their UID. The next pass
+	// counts them as just heard from, so a cache behind does not have them read
+	// again every pass.
+	heardMu sync.Mutex
+	heard   map[string]types.UID
+	// assumed is the assignments the scheduler wrote, or is writing, that its cache
+	// does not show yet, by chunk name. Passes can follow each other faster than the
+	// cache follows the writes; without them the next pass would fill the same slots
+	// again. A pass assumes an assignment before writing it, and the write, which
+	// runs on its own, drops it if it fails.
+	assumedMu sync.Mutex
+	assumed   map[string]*assumedAssignment
+	// writes counts the assignment writes in flight, at most
+	// schedulerAssignConcurrency at once by writeSem.
+	writes   sync.WaitGroup
+	writeSem chan struct{}
+	// tasks runs the other writes the passes decide on, off the passes.
+	tasks *taskQueue
+	// sinceStarved is the assignments made by priority since the last one made to
+	// a starving chunk, up to starvationShare-1. Counted across passes: a pass
+	// often fills only the one slot a finished chunk freed.
+	sinceStarved int
+	// lastContact is when the apiserver last answered the scheduler's probe.
+	lastContact time.Time
+	// done closes once the scheduler started by Start has stopped.
+	done chan struct{}
+}
+
+// contact tells whether the apiserver answers the scheduler, asking it at most
+// every schedulerProbeInterval, and for how long the scheduler was cut off from
+// it until now, if it was: the apiserver did not answer, or the scheduler did not
+// run, for longer than schedulerContactGap. While cut off, the scheduler's cache stands still and the
+// runners' heartbeats may not get through either, so every runner looks silent
+// at once; that silence says nothing about the runners.
+func (c *ChunkSchedulerController) contact(ctx context.Context, now time.Time) (connected bool, cutOff time.Duration) {
+	since := now.Sub(c.lastContact)
+	if !c.lastContact.IsZero() && since < schedulerProbeInterval {
+		return true, 0
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, schedulerProbeTimeout)
+	defer cancel()
+	_, err := c.client.TaskV1alpha1().Runners().List(probeCtx, metav1.ListOptions{Limit: 1})
+	if err != nil {
+		klog.Warningf("The apiserver does not answer the chunk scheduler, not scheduling: %v", err)
+		return false, 0
+	}
+	if !c.lastContact.IsZero() && since > schedulerContactGap {
+		cutOff = since
+	}
+	c.lastContact = now
+	return true, cutOff
+}
+
+// forgive counts every runner as just heard from, and every assignment as just
+// made, after the scheduler was cut off from the apiserver: the runners get a full
+// timeout to report again before their chunks are released.
+func (c *ChunkSchedulerController) forgive(now time.Time) {
+	for name, h := range c.heartbeats {
+		h.seen = now
+		c.heartbeats[name] = h
+	}
+	for name, a := range c.assignedAt {
+		a.since = now
+		c.assignedAt[name] = a
+	}
+}
+
+// heartbeat is a runner's heartbeat as the scheduler saw it. The scheduler times
+// a runner by its own clock from when the heartbeat changed, as the node lifecycle
+// controller does with leases, instead of comparing its clock with the runner's:
+// status.heartbeatTime is the runner's clock, which may be off.
+type heartbeat struct {
+	uid   types.UID
+	value metav1.Time
+	seen  time.Time
+}
+
+// observeHeartbeats records the runners' heartbeats that changed since the last
+// pass, and forgets the runners that are gone. A runner seen for the first time,
+// as after the controller starts or before the runner's first heartbeat, counts
+// as just heard from.
+func (c *ChunkSchedulerController) observeHeartbeats(runners []*v1alpha1.Runner, now time.Time) {
+	names := make(map[string]struct{}, len(runners))
+	for _, runner := range runners {
+		names[runner.Name] = struct{}{}
+		h, ok := c.heartbeats[runner.Name]
+		if !ok || h.uid != runner.UID || !h.value.Equal(&runner.Status.HeartbeatTime) {
+			c.heartbeats[runner.Name] = heartbeat{uid: runner.UID, value: runner.Status.HeartbeatTime, seen: now}
+		}
+	}
+	for name := range c.heartbeats {
+		if _, ok := names[name]; !ok {
+			delete(c.heartbeats, name)
+		}
+	}
+	c.heardMu.Lock()
+	for name, uid := range c.heard {
+		if h, ok := c.heartbeats[name]; ok && h.uid == uid {
+			h.seen = now
+			c.heartbeats[name] = h
+		}
+	}
+	clear(c.heard)
+	c.heardMu.Unlock()
+}
+
+// sinceHeartbeat is how long ago the runner's heartbeat was last seen to change.
+func (c *ChunkSchedulerController) sinceHeartbeat(runner *v1alpha1.Runner, now time.Time) time.Duration {
+	h, ok := c.heartbeats[runner.Name]
+	if !ok {
+		return 0
+	}
+	return now.Sub(h.seen)
+}
+
+// assumedAssignment is an assignment the scheduler wrote: the chunk as the cache
+// held it when the scheduler assigned it, the runner it went to, and when.
+// written is set, under assumedMu, once the write succeeded.
+type assumedAssignment struct {
+	chunk   *v1alpha1.Chunk
+	runner  string
+	at      time.Time
+	written bool
+}
+
+// forgetAssumed drops the assumed assignments the cache has caught up with: the
+// chunk is gone, or the cache holds another version of it than the one assigned
+// from, which then tells who holds the chunk. One the cache does not show past
+// assumeTTL is dropped too, but not while it is being written: it would free its
+// slot, and the chunk, for another assignment the write may still beat.
+func (c *ChunkSchedulerController) forgetAssumed(now time.Time) {
+	c.assumedMu.Lock()
+	defer c.assumedMu.Unlock()
+	for name, a := range c.assumed {
+		cached, err := c.chunkInformer.Lister().Get(name)
+		if err != nil || !schedule.IsUnassignedPending(cached) ||
+			cached.ResourceVersion != a.chunk.ResourceVersion || (a.written && now.Sub(a.at) > assumeTTL) {
+			delete(c.assumed, name)
+		}
+	}
+}
+
+// assumedByRunner returns the chunks assumed assigned to each runner, and the
+// names of all the chunks assumed assigned.
+func (c *ChunkSchedulerController) assumedByRunner() (map[string][]*v1alpha1.Chunk, map[string]struct{}) {
+	c.assumedMu.Lock()
+	defer c.assumedMu.Unlock()
+	byRunner := map[string][]*v1alpha1.Chunk{}
+	names := make(map[string]struct{}, len(c.assumed))
+	for name, a := range c.assumed {
+		byRunner[a.runner] = append(byRunner[a.runner], a.chunk)
+		names[name] = struct{}{}
+	}
+	return byRunner, names
+}
+
+func (c *ChunkSchedulerController) assume(name string, a *assumedAssignment) {
+	c.assumedMu.Lock()
+	defer c.assumedMu.Unlock()
+	c.assumed[name] = a
+}
+
+// unassume drops the assumed assignment a, the one its write failed for; not
+// another assumed since for the same chunk.
+func (c *ChunkSchedulerController) unassume(name string, a *assumedAssignment) {
+	c.assumedMu.Lock()
+	defer c.assumedMu.Unlock()
+	if c.assumed[name] == a {
+		delete(c.assumed, name)
+	}
+}
+
+// wrote marks the assumed assignment a written.
+func (c *ChunkSchedulerController) wrote(a *assumedAssignment) {
+	c.assumedMu.Lock()
+	defer c.assumedMu.Unlock()
+	a.written = true
+}
+
+type assignment struct {
+	runner string
+	since  time.Time
+}
+
+// NewChunkSchedulerController creates a new ChunkSchedulerController.
+func NewChunkSchedulerController(
+	handlerName string,
+	client versioned.Interface,
+	sharedInformerFactory externalversions.SharedInformerFactory,
+) *ChunkSchedulerController {
+	c := &ChunkSchedulerController{
+		handlerName:    handlerName,
+		client:         client,
+		chunkInformer:  sharedInformerFactory.Task().V1alpha1().Chunks(),
+		bearerInformer: sharedInformerFactory.Task().V1alpha1().Bearers(),
+		runnerInformer: sharedInformerFactory.Task().V1alpha1().Runners(),
+		signal:         make(chan struct{}, 1),
+		now:            time.Now,
+		assignedAt:     map[string]assignment{},
+		assumed:        map[string]*assumedAssignment{},
+		heartbeats:     map[string]heartbeat{},
+		heard:          map[string]types.UID{},
+		writeSem:       make(chan struct{}, schedulerAssignConcurrency),
+		sinceStarved:   starvationShare - 1,
+		tasks:          newTaskQueue(),
+	}
+	c.stats = newRunnerStats()
+	addChunkIndexers(c.chunkInformer.Informer())
+
+	// Only the changes that can let a chunk be assigned start a pass. The progress
+	// every running chunk reports and the heartbeat every runner sends do not: under
+	// load they come many times a second, and would keep the scheduler passing all
+	// the time. What they tell, as a runner gone silent, the pass every
+	// schedulerResync sees.
+	c.chunkInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
+		AddFunc: func(obj interface{}) { c.enqueue() },
+		UpdateFunc: func(oldObj, newObj interface{}) {
+			oldChunk, ok1 := oldObj.(*v1alpha1.Chunk)
+			chunk, ok2 := newObj.(*v1alpha1.Chunk)
+			if !ok1 || !ok2 || chunkSchedulingChanged(oldChunk, chunk) {
+				c.enqueue()
+			}
+		},
+		DeleteFunc: func(obj interface{}) { c.enqueue() },
+	})
+	c.bearerInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
+		AddFunc: func(obj interface{}) { c.enqueue() },
+		UpdateFunc: func(oldObj, newObj interface{}) {
+			oldBearer, ok1 := oldObj.(*v1alpha1.Bearer)
+			bearer, ok2 := newObj.(*v1alpha1.Bearer)
+			if !ok1 || !ok2 || bearerSchedulingChanged(oldBearer, bearer) {
+				c.enqueue()
+			}
+		},
+		DeleteFunc: func(obj interface{}) { c.enqueue() },
+	})
+	c.runnerInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
+		AddFunc: func(obj interface{}) { c.enqueue() },
+		UpdateFunc: func(oldObj, newObj interface{}) {
+			oldRunner, ok1 := oldObj.(*v1alpha1.Runner)
+			runner, ok2 := newObj.(*v1alpha1.Runner)
+			if !ok1 || !ok2 || runnerSchedulingChanged(oldRunner, runner) {
+				c.enqueue()
+			}
+		},
+		DeleteFunc: func(obj interface{}) { c.enqueue() },
+	})
+	return c
+}
+
+// chunkSchedulingChanged reports whether a chunk update can change what the
+// scheduler assigns: whether it waits in the queue or where in it, who holds it,
+// its phase, which its successor's start depends on, and whether it takes a slot.
+// A running chunk reporting progress changes none of these, unless it finished
+// its transfer and waits for its predecessor, which frees its slot.
+func chunkSchedulingChanged(old, chunk *v1alpha1.Chunk) bool {
+	return old.Status.HandlerName != chunk.Status.HandlerName ||
+		old.Status.Phase != chunk.Status.Phase ||
+		old.Status.Retry != chunk.Status.Retry ||
+		old.Spec.Priority != chunk.Spec.Priority ||
+		old.Spec.BearerName != chunk.Spec.BearerName ||
+		old.Spec.Sha256PartialPreviousName != chunk.Spec.Sha256PartialPreviousName ||
+		schedule.HoldsSlot(old) != schedule.HoldsSlot(chunk)
+}
+
+// bearerSchedulingChanged reports whether a bearer update can let its chunks start.
+func bearerSchedulingChanged(old, bearer *v1alpha1.Bearer) bool {
+	return old.Status.Phase != bearer.Status.Phase ||
+		!equality.Semantic.DeepEqual(old.Status.TokenInfo, bearer.Status.TokenInfo)
+}
+
+// runnerSchedulingChanged reports whether a runner update can change what it is
+// assigned: not its heartbeat, throughput and hosts, which it reports every few
+// seconds, but whether it takes chunks and how many.
+func runnerSchedulingChanged(old, runner *v1alpha1.Runner) bool {
+	return old.UID != runner.UID ||
+		old.Status.Phase != runner.Status.Phase ||
+		old.Spec.Unschedulable != runner.Spec.Unschedulable ||
+		!maps.Equal(old.Status.Capacity, runner.Status.Capacity)
+}
+
+func (c *ChunkSchedulerController) enqueue() {
+	select {
+	case c.signal <- struct{}{}:
+	default:
+	}
+}
+
+// Start starts the scheduler.
+func (c *ChunkSchedulerController) Start(ctx context.Context) error {
+	c.done = make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		c.tasks.run(ctx)
+	}()
+	go func() {
+		defer wg.Done()
+		c.run(ctx)
+		c.writes.Wait()
+	}()
+	go func() {
+		wg.Wait()
+		close(c.done)
+	}()
+	return nil
+}
+
+// Shutdown hands back the chunks assigned to runners and not started, once the
+// scheduler has stopped. Only a scheduler takes such a chunk back: were this the
+// last one, as when the controller manager is rolled back to a version that leaves
+// the chunks to the runners, a chunk assigned to a runner that is gone would wait
+// forever. Another scheduler still running assigns them again.
+func (c *ChunkSchedulerController) Shutdown(ctx context.Context) error {
+	if c.done != nil {
+		select {
+		case <-c.done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	// The writes the last passes decided on and did not get to.
+	c.tasks.drain(ctx)
+	chunks, err := chunksByIndex(c.chunkInformer.Informer().GetIndexer(), chunkQueuedIndex, chunkAssignedValue)
+	if err != nil {
+		return err
+	}
+	handedBack := 0
+	for _, chunk := range chunks {
+		if c.unassign(ctx, chunk) {
+			handedBack++
+		}
+	}
+	// The assignments the cache does not show yet.
+	c.assumedMu.Lock()
+	assumed := maps.Clone(c.assumed)
+	c.assumedMu.Unlock()
+	for name, a := range assumed {
+		chunk, err := c.client.TaskV1alpha1().Chunks().Get(ctx, name, metav1.GetOptions{})
+		if err != nil {
+			continue
+		}
+		if chunk.Status.HandlerName == a.runner && chunk.Status.Phase == v1alpha1.ChunkPhasePending && c.unassign(ctx, chunk) {
+			handedBack++
+		}
+	}
+	if handedBack != 0 {
+		klog.Infof("Handed back %d chunks assigned to runners and not started", handedBack)
+	}
+	return nil
+}
+
+func (c *ChunkSchedulerController) run(ctx context.Context) {
+	if !cache.WaitForCacheSync(ctx.Done(),
+		c.chunkInformer.Informer().HasSynced,
+		c.bearerInformer.Informer().HasSynced,
+		c.runnerInformer.Informer().HasSynced,
+	) {
+		return
+	}
+	for {
+		c.reconcile(ctx)
+		select {
+		case <-c.signal:
+		case <-time.After(schedulerResync):
+		case <-ctx.Done():
+			return
+		}
+		select {
+		case <-time.After(schedulerMinInterval):
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+// runnerSlots is the free capacity of one runner during a scheduling pass.
+type runnerSlots struct {
+	name   string
+	runner *v1alpha1.Runner
+	heavy  int64
+	light  int64
+	// shared means chunks without a destination take the same slots as the others.
+	shared bool
+	// saturated means the runner downloads near its bandwidth capacity already.
+	saturated bool
+	// bandwidth is the runner's bandwidth capacity, 0 if unknown, and ingress
+	// its download speed plus what the chunks assigned in this pass should add.
+	bandwidth float64
+	ingress   float64
+	// load is the number of chunks with a destination it holds, by source host.
+	load map[string]int
+}
+
+// addLoad counts a chunk with a destination assigned to the runner, expected to
+// download at speed, and marks the runner saturated once that fills its bandwidth.
+func (s *runnerSlots) addLoad(host string, speed float64) {
+	s.load[host]++
+	if s.bandwidth > 0 {
+		s.ingress += speed
+		s.saturated = s.ingress >= bandwidthSaturation*s.bandwidth
+	}
+}
+
+func (s *runnerSlots) free(light bool) *int64 {
+	if light && !s.shared {
+		return &s.light
+	}
+	return &s.heavy
+}
+
+func (c *ChunkSchedulerController) reconcile(ctx context.Context) {
+	now := c.now()
+	connected, cutOff := c.contact(ctx, now)
+	if !connected {
+		return
+	}
+	runners, err := c.runnerInformer.Lister().List(labels.Everything())
+	if err != nil {
+		klog.Errorf("failed to list runners: %v", err)
+		return
+	}
+
+	c.observeHeartbeats(runners, now)
+	if cutOff > 0 {
+		klog.Infof("The chunk scheduler was cut off from the apiserver for %s: giving %d runners a new timeout", cutOff, len(runners))
+		c.forgive(now)
+	}
+
+	c.forgetAssumed(now)
+	assumed, assumedNames := c.assumedByRunner()
+
+	var slots []*runnerSlots
+	for _, runner := range runners {
+		if since := c.sinceHeartbeat(runner, now); since > schedule.RunnerTimeout {
+			c.stats.forget(runner.Name)
+			// A runner already Unknown is also timed by its own heartbeat, which
+			// may be off by its clock but not by hours: the time the scheduler saw
+			// it starts again with every restart of the controller manager.
+			gc := since > runnerGCAfter ||
+				(runner.Status.Phase == v1alpha1.RunnerPhaseUnknown && now.Sub(runner.Status.HeartbeatTime.Time) > runnerGCAfter)
+			runner := runner
+			c.tasks.add("release/"+runner.Name, func(ctx context.Context) {
+				c.releaseRunner(ctx, runner, gc)
+			})
+			continue
+		}
+		s, err := c.runnerSlots(runner, now, assumed[runner.Name])
+		if err != nil {
+			klog.Errorf("failed to count chunks of runner %s: %v", runner.Name, err)
+			continue
+		}
+		if runner.Status.Phase != v1alpha1.RunnerPhaseReady || runner.Spec.Unschedulable {
+			continue
+		}
+		slots = append(slots, s)
+	}
+	c.takeBackStale(now)
+	c.forgetAssignments()
+	c.stats.expire(now)
+
+	if len(slots) == 0 {
+		return
+	}
+	c.assign(ctx, slots, assumedNames, now)
+}
+
+// runnerSlots counts the runner's free slots, and queues taking back the chunks
+// assigned to it that it has not started for too long; they count as held until
+// the cache shows them taken back.
+// assumed is the chunks assigned to it that the cache does not show yet.
+func (c *ChunkSchedulerController) runnerSlots(runner *v1alpha1.Runner, now time.Time, assumed []*v1alpha1.Chunk) (*runnerSlots, error) {
+	chunksCap, lightCap, shared := schedule.Capacity(runner)
+	s := &runnerSlots{
+		name:   runner.Name,
+		runner: runner,
+		heavy:  chunksCap,
+		light:  lightCap,
+		shared: shared,
+	}
+	s.load = map[string]int{}
+	if bandwidth := schedule.Bandwidth(runner); bandwidth > 0 {
+		s.bandwidth = float64(bandwidth)
+		s.ingress = float64(runner.Status.Throughput.Ingress)
+		s.saturated = s.ingress >= bandwidthSaturation*s.bandwidth
+	}
+	chunks, err := chunksByIndex(c.chunkInformer.Informer().GetIndexer(), chunkByHandlerIndex, runner.Name)
+	if err != nil {
+		return nil, err
+	}
+	// downloading is the number of chunks the runner downloads from each source host.
+	downloading := map[string]int{}
+	for _, chunk := range chunks {
+		if schedule.HoldsSlot(chunk) {
+			light := schedule.IsLight(chunk)
+			*s.free(light) -= 1
+			if !light {
+				s.load[schedule.SourceHost(chunk)]++
+			}
+		}
+		if schedule.IsDownloading(chunk) {
+			if host := schedule.SourceHost(chunk); host != "" {
+				downloading[host]++
+			}
+		}
+	}
+	// The chunks just assigned to the runner, which the cache does not show yet.
+	for _, chunk := range assumed {
+		light := schedule.IsLight(chunk)
+		*s.free(light) -= 1
+		if !light {
+			s.load[schedule.SourceHost(chunk)]++
+		}
+	}
+	c.stats.report(runner, downloading, now)
+	return s, nil
+}
+
+// takeBackStale queues taking back the chunks assigned and not started for longer
+// than assignTimeout, whoever they were assigned to. A runner that is gone is
+// included: one shutting down releases its chunks and then deletes its Runner,
+// and an assignment written in between would otherwise wait forever, as only the
+// scheduler takes back a chunk assigned and not started. They count against their
+// runner's slots until the cache shows them taken back.
+func (c *ChunkSchedulerController) takeBackStale(now time.Time) {
+	chunks, err := chunksByIndex(c.chunkInformer.Informer().GetIndexer(), chunkQueuedIndex, chunkAssignedValue)
+	if err != nil {
+		klog.Errorf("failed to list assigned chunks: %v", err)
+		return
+	}
+	for _, chunk := range chunks {
+		runner := chunk.Status.HandlerName
+		a, ok := c.assignedAt[chunk.Name]
+		if !ok || a.runner != runner {
+			a = assignment{runner: runner, since: now}
+			c.assignedAt[chunk.Name] = a
+		}
+		if now.Sub(a.since) <= assignTimeout {
+			continue
+		}
+		c.tasks.add("unassign/"+chunk.Name, func(ctx context.Context) {
+			if c.unassign(ctx, chunk) {
+				klog.Infof("Took back chunk %s that runner %s did not start", chunk.Name, runner)
+			}
+		})
+	}
+}
+
+// forgetAssignments drops the records of chunks no longer assigned and waiting.
+func (c *ChunkSchedulerController) forgetAssignments() {
+	for name, a := range c.assignedAt {
+		chunk, err := c.chunkInformer.Lister().Get(name)
+		if err != nil || chunk.Status.HandlerName != a.runner || chunk.Status.Phase != v1alpha1.ChunkPhasePending {
+			delete(c.assignedAt, name)
+		}
+	}
+}
+
+func (c *ChunkSchedulerController) unassign(ctx context.Context, chunk *v1alpha1.Chunk) bool {
+	chunk = chunk.DeepCopy()
+	chunk.Status.HandlerName = ""
+	chunk.Status.Phase = v1alpha1.ChunkPhasePending
+	chunk.Status.Conditions = nil
+	_, err := c.client.TaskV1alpha1().Chunks().UpdateStatus(ctx, chunk, metav1.UpdateOptions{})
+	if err != nil {
+		if !apierrors.IsConflict(err) && !apierrors.IsNotFound(err) {
+			klog.Warningf("Failed to take back chunk %s: %v", chunk.Name, err)
+		}
+		return false
+	}
+	return true
+}
+
+// releaseRunner returns the chunks of a runner that stopped reporting itself to
+// the queue, marks the runner Unknown, and, with gc, deletes it as gone long enough.
+//
+// The chunks it holds when it is found silent are all released, and the runner is
+// marked Unknown once they are. From then on only the chunks assigned and not
+// started are: nothing is assigned to an Unknown runner, so a chunk running under
+// its name was claimed by a runner that claims chunks itself, as an older version
+// started under the same name after a rollback, which reports no Runner and is not
+// silent at all. The ReleaseChunkController still takes those back if they stall.
+//
+// It acts only once stillSilent finds the runner as the pass saw it, and acts on
+// the runner as read then.
+func (c *ChunkSchedulerController) releaseRunner(ctx context.Context, seen *v1alpha1.Runner, gc bool) {
+	chunks, err := chunksByIndex(c.chunkInformer.Informer().GetIndexer(), chunkByHandlerIndex, seen.Name)
+	if err != nil {
+		klog.Errorf("failed to list chunks of runner %s: %v", seen.Name, err)
+		return
+	}
+	unknown := seen.Status.Phase == v1alpha1.RunnerPhaseUnknown
+	var release []*v1alpha1.Chunk
+	for _, chunk := range chunks {
+		switch chunk.Status.Phase {
+		case v1alpha1.ChunkPhasePending:
+		case v1alpha1.ChunkPhaseRunning, v1alpha1.ChunkPhaseUnknown:
+			if unknown {
+				continue
+			}
+		default:
+			continue
+		}
+		release = append(release, chunk)
+	}
+	if len(release) == 0 && unknown && !gc {
+		return
+	}
+	runner, silent := c.stillSilent(ctx, seen)
+	if !silent {
+		return
+	}
+
+	released := true
+	for _, chunk := range release {
+		if c.unassign(ctx, chunk) {
+			klog.Infof("Released chunk %s of runner %s, which stopped reporting", chunk.Name, runner.Name)
+		} else {
+			released = false
+		}
+	}
+
+	if gc {
+		c.deleteRunner(ctx, runner)
+		return
+	}
+	// Not before its chunks are released: the next pass tries the rest again.
+	if !unknown && released {
+		c.markUnknown(ctx, runner)
+	}
+}
+
+// stillSilent reads the runner from the apiserver before the scheduler acts on it
+// as silent. The pass judged it by the cache, which may be behind, as when the
+// watch of the runners is stuck: then every runner would look silent. And the
+// runner may have reported itself since the pass. One whose UID or heartbeat is not
+// the one the pass saw is left alone, and counts as just heard from.
+func (c *ChunkSchedulerController) stillSilent(ctx context.Context, seen *v1alpha1.Runner) (*v1alpha1.Runner, bool) {
+	getCtx, cancel := context.WithTimeout(ctx, assignWriteTimeout)
+	defer cancel()
+	runner, err := c.client.TaskV1alpha1().Runners().Get(getCtx, seen.Name, metav1.GetOptions{})
+	if err != nil {
+		if !apierrors.IsNotFound(err) {
+			klog.Warningf("Failed to read runner %s: %v", seen.Name, err)
+		}
+		return nil, false
+	}
+	if runner.UID != seen.UID || !runner.Status.HeartbeatTime.Equal(&seen.Status.HeartbeatTime) {
+		klog.Infof("Runner %s reported itself at %s, after the heartbeat the cache shows: leaving it be", runner.Name, runner.Status.HeartbeatTime)
+		c.heardMu.Lock()
+		c.heard[runner.Name] = runner.UID
+		c.heardMu.Unlock()
+		return nil, false
+	}
+	return runner, true
+}
+
+// markUnknown sets the phase of a runner that stopped reporting itself to Unknown,
+// as the node lifecycle controller does for a node whose kubelet went silent.
+func (c *ChunkSchedulerController) markUnknown(ctx context.Context, runner *v1alpha1.Runner) {
+	runner = runner.DeepCopy()
+	runner.Status.Phase = v1alpha1.RunnerPhaseUnknown
+	runner.Status.Conditions = v1alpha1.AppendConditions(runner.Status.Conditions, v1alpha1.Condition{
+		Type:    v1alpha1.RunnerConditionNotResponding,
+		Message: fmt.Sprintf("runner stopped reporting itself, last heartbeat at %s", runner.Status.HeartbeatTime.UTC().Format(time.RFC3339)),
+	})
+	_, err := c.client.TaskV1alpha1().Runners().UpdateStatus(ctx, runner, metav1.UpdateOptions{})
+	if err != nil {
+		if !apierrors.IsConflict(err) && !apierrors.IsNotFound(err) {
+			klog.Warningf("Failed to mark runner %s unknown: %v", runner.Name, err)
+		}
+		return
+	}
+	klog.Infof("Marked runner %s unknown, last heartbeat at %s", runner.Name, runner.Status.HeartbeatTime)
+}
+
+// deleteRunner removes a runner gone for longer than runnerGCAfter.
+func (c *ChunkSchedulerController) deleteRunner(ctx context.Context, runner *v1alpha1.Runner) {
+	rv := runner.ResourceVersion
+	err := c.client.TaskV1alpha1().Runners().Delete(ctx, runner.Name, metav1.DeleteOptions{
+		Preconditions: &metav1.Preconditions{ResourceVersion: &rv},
+	})
+	if err != nil {
+		if !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
+			klog.Warningf("Failed to delete runner %s: %v", runner.Name, err)
+		}
+		return
+	}
+	klog.Infof("Deleted runner %s, gone since %s", runner.Name, runner.Status.HeartbeatTime)
+}
+
+// openSlots tells whether any runner takes chunks with a destination, and any
+// takes chunks without one. A saturated runner still takes light chunks: in its
+// own light slots, or in shared ones.
+func openSlots(slots []*runnerSlots) (heavy, light bool) {
+	for _, s := range slots {
+		if s.heavy > 0 && !s.saturated {
+			heavy = true
+		}
+		if (s.shared && s.heavy > 0) || (!s.shared && s.light > 0) {
+			light = true
+		}
+		if heavy && light {
+			break
+		}
+	}
+	return heavy, light
+}
+
+// route is what decides which runners a chunk may go to: whether it is light, and
+// the hosts it talks to, which may throttle runners.
+type route struct {
+	light bool
+	hosts string
+}
+
+// assign hands the pending chunks, in queue order, to the runners with free slots.
+//
+// The queue order is priority first, so chunks of a lower priority wait while
+// higher ones keep coming. Once a chunk has waited starvationAge it also takes
+// part in a second lane, the one waiting longest first, which gets one in
+// starvationShare of the assignments, counted across passes: the starving get
+// through however busy the queue is, and priority orders the rest. A backlog
+// older than starvationAge stays in the priority lane too, so it is still
+// ordered by priority.
+//
+// A pass takes chunks from the queue only until the slots are full, and skips a
+// chunk that cannot go anywhere cheaply: the checks that need no runner come
+// first, and once a route found no runner, the chunks on the same route are
+// skipped without asking the runners again; within a pass slots only fill up.
+// assumed is the chunks assigned already that the cache does not show so.
+func (c *ChunkSchedulerController) assign(ctx context.Context, slots []*runnerSlots, assumed map[string]struct{}, now time.Time) {
+	openHeavy, openLight := openSlots(slots)
+	if !openHeavy && !openLight {
+		return
+	}
+
+	// The index holds the queue, so a pass does not walk the chunks that run or are done.
+	pending, err := chunksByIndex(c.chunkInformer.Informer().GetIndexer(), chunkQueuedIndex, chunkQueuedValue)
+	if err != nil {
+		klog.Errorf("failed to list pending chunks: %v", err)
+		return
+	}
+	if len(pending) == 0 {
+		return
+	}
+	queued := len(pending)
+	var overdue []*v1alpha1.Chunk
+	for _, chunk := range pending {
+		if now.Sub(schedule.QueueTime(chunk)) > starvationAge {
+			overdue = append(overdue, chunk)
+		}
+	}
+	starved := schedule.NewOldestFirstQueue(overdue)
+	queue := schedule.NewPendingQueue(pending, schedulerShuffleWindow)
+	// Ties go to a random runner, so equal runners share the work.
+	rand.Shuffle(len(slots), func(i, j int) { slots[i], slots[j] = slots[j], slots[i] })
+
+	type binding struct {
+		chunk *v1alpha1.Chunk
+		slots *runnerSlots
+	}
+	var bindings []binding
+	// bound is the chunks assigned in this pass.
+	bound := map[string]struct{}{}
+	// successors is the chunks skipped for their predecessor, by its name. They
+	// are taken right after it, should it be assigned in this pass, so a blob's
+	// parts are assigned together instead of one pass after another.
+	successors := map[string][]*v1alpha1.Chunk{}
+	var next []*v1alpha1.Chunk
+	blocked := map[route]struct{}{}
+	var candidates []*runnerSlots
+	for openHeavy || openLight {
+		var chunk *v1alpha1.Chunk
+		fromStarved := false
+		if n := len(next); n > 0 {
+			chunk, next = next[n-1], next[:n-1]
+		} else if starved.Len() > 0 && c.sinceStarved >= starvationShare-1 {
+			chunk, fromStarved = starved.Next(), true
+		} else if chunk = queue.Next(); chunk == nil {
+			break
+		}
+		if _, ok := bound[chunk.Name]; ok {
+			// Taken in the other lane already.
+			continue
+		}
+		if _, ok := assumed[chunk.Name]; ok {
+			// Assigned already; the cache has not caught up.
+			continue
+		}
+		light := schedule.IsLight(chunk)
+		if (light && !openLight) || (!light && !openHeavy) {
+			continue
+		}
+
+		if chunk.Spec.BearerName != "" {
+			bearer, err := c.bearerInformer.Lister().Get(chunk.Spec.BearerName)
+			if err == nil {
+				switch schedule.CheckBearer(bearer, now) {
+				case schedule.BearerNoToken:
+					continue
+				case schedule.BearerExpired:
+					if bearer.Status.Phase == v1alpha1.BearerPhaseSucceeded {
+						c.tasks.add("bearer/"+bearer.Name, func(ctx context.Context) {
+							c.resetBearer(ctx, bearer)
+						})
+					}
+					continue
+				}
+			}
+		}
+		switch schedule.CheckPredecessor(chunk, c.chunkInformer.Lister()) {
+		case schedule.PredecessorReady:
+		case schedule.PredecessorPending:
+			prev := chunk.Spec.Sha256PartialPreviousName
+			_, inPass := bound[prev]
+			_, inFlight := assumed[prev]
+			if !inPass && !inFlight {
+				successors[prev] = append(successors[prev], chunk)
+				continue
+			}
+		default:
+			continue
+		}
+
+		hosts := schedule.Hosts(chunk)
+		r := route{light: light, hosts: strings.Join(hosts, " ")}
+		if _, ok := blocked[r]; ok {
+			continue
+		}
+		candidates = candidates[:0]
+		for _, s := range slots {
+			if *s.free(light) <= 0 || (!light && s.saturated) || c.stats.throttled(s.name, hosts, now) {
+				continue
+			}
+			candidates = append(candidates, s)
+		}
+		if len(candidates) == 0 {
+			blocked[r] = struct{}{}
+			continue
+		}
+		var best *runnerSlots
+		var bestSpeed float64
+		if light {
+			// Light chunks only ask their source: any runner with a free slot will do.
+			for _, s := range candidates {
+				if best == nil || *s.free(light) > *best.free(light) {
+					best = s
+				}
+			}
+		} else {
+			best, bestSpeed = c.pickBySpeed(candidates, schedule.SourceHost(chunk), now)
+		}
+
+		*best.free(light) -= 1
+		if !light {
+			best.addLoad(schedule.SourceHost(chunk), bestSpeed)
+		}
+		if *best.free(light) <= 0 || best.saturated {
+			openHeavy, openLight = openSlots(slots)
+		}
+		bindings = append(bindings, binding{chunk: chunk, slots: best})
+		bound[chunk.Name] = struct{}{}
+		if fromStarved {
+			c.sinceStarved = 0
+		} else if c.sinceStarved < starvationShare-1 {
+			c.sinceStarved++
+		}
+		if waiting := successors[chunk.Name]; len(waiting) > 0 {
+			delete(successors, chunk.Name)
+			// Taken last first: put the earliest in the queue on top.
+			for i := len(waiting) - 1; i >= 0; i-- {
+				next = append(next, waiting[i])
+			}
+		}
+	}
+	if len(bindings) == 0 {
+		return
+	}
+
+	// The writes run on their own, so a slow apiserver does not hold up the next
+	// pass. Each assignment counts as assumed from now, so the next pass does not
+	// fill its slot again; a write that fails drops it.
+	for _, b := range bindings {
+		a := &assumedAssignment{chunk: b.chunk, runner: b.slots.name, at: now}
+		c.assume(b.chunk.Name, a)
+		c.writes.Add(1)
+		go func() {
+			defer c.writes.Done()
+			select {
+			case c.writeSem <- struct{}{}:
+			case <-ctx.Done():
+				c.unassume(b.chunk.Name, a)
+				return
+			}
+			defer func() { <-c.writeSem }()
+			chunk := b.chunk.DeepCopy()
+			chunk.Status.HandlerName = b.slots.name
+			chunk.Status.Phase = v1alpha1.ChunkPhasePending
+			writeCtx, cancel := context.WithTimeout(ctx, assignWriteTimeout)
+			_, err := c.client.TaskV1alpha1().Chunks().UpdateStatus(writeCtx, chunk, metav1.UpdateOptions{})
+			cancel()
+			if err == nil {
+				c.wrote(a)
+			} else {
+				c.unassume(b.chunk.Name, a)
+				// A runner claiming chunks itself got there first, or the chunk changed.
+				if !apierrors.IsConflict(err) && !apierrors.IsNotFound(err) {
+					klog.Warningf("Failed to assign chunk %s to runner %s: %v", chunk.Name, b.slots.name, err)
+				}
+			}
+		}()
+	}
+	klog.Infof("Assigning %d chunks to %d runners: pending=%d", len(bindings), len(slots), queued)
+}
+
+// pickBySpeed picks the runner a chunk downloading from host should get the most
+// speed on. A runner whose m chunks from the host got perChunk each lately got
+// m*perChunk in all; the n chunks of the host it holds now, those assigned in
+// this pass included, share that with one more: perChunk*m/(n+1). That falls with
+// each chunk the pass adds, as the total it was measured at does not grow with
+// them. The chunk is expected to get no more than one got lately, as when the
+// runner holds fewer than it was measured with: the host may limit a connection.
+// A runner that reported no speed with the host lately is expected to do as well
+// as the others on average, so it gets chunks and reports one; whether the host
+// limits a connection or a runner is not known of it, so its chunks of the host
+// share that speed, which spreads them over such runners. Ties go to the runner
+// with the most free slots.
+// It returns the runner and the speed the chunk is expected to get.
+func (c *ChunkSchedulerController) pickBySpeed(candidates []*runnerSlots, host string, now time.Time) (*runnerSlots, float64) {
+	perChunk := make([]float64, len(candidates))
+	sharedBy := make([]int, len(candidates))
+	var sum float64
+	var known int
+	for i, s := range candidates {
+		if speed, m, ok := c.stats.perChunk(s.name, host, now); ok {
+			perChunk[i], sharedBy[i] = speed, m
+			sum += speed
+			known++
+		}
+	}
+	prior := 1.0
+	if known > 0 {
+		prior = sum / float64(known)
+	}
+
+	var best *runnerSlots
+	var bestScore, bestSpeed float64
+	for i, s := range candidates {
+		n := s.load[host]
+		var score float64
+		if speed := perChunk[i]; speed > 0 {
+			score = speed * min(1, float64(max(sharedBy[i], 1))/float64(n+1))
+		} else {
+			score = prior / float64(n+1)
+		}
+		if best == nil || score > bestScore || (score == bestScore && s.heavy > best.heavy) {
+			best, bestScore, bestSpeed = s, score, score
+		}
+	}
+	if known == 0 {
+		// Nothing is known of the host: count no speed against bandwidth.
+		bestSpeed = 0
+	}
+	return best, bestSpeed
+}
+
+func (c *ChunkSchedulerController) resetBearer(ctx context.Context, bearer *v1alpha1.Bearer) {
+	_, err := utils.UpdateResourceStatusWithRetry(ctx, c.client.TaskV1alpha1().Bearers(), bearer, func(bearer *v1alpha1.Bearer) *v1alpha1.Bearer {
+		if bearer.Status.Phase == v1alpha1.BearerPhaseSucceeded && schedule.CheckBearer(bearer, c.now()) == schedule.BearerExpired {
+			bearer.Status.HandlerName = ""
+			bearer.Status.Phase = v1alpha1.BearerPhasePending
+		}
+		return bearer
+	})
+	if err != nil {
+		klog.Warningf("Failed to reset bearer %s: %v", bearer.Name, err)
+	}
+}

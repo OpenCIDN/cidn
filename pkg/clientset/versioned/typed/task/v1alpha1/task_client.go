@@ -32,6 +32,7 @@ type TaskV1alpha1Interface interface {
 	BlobsGetter
 	ChunksGetter
 	MultipartsGetter
+	RunnersGetter
 }
 
 // TaskV1alpha1Client is used to interact with features provided by the task.opencidn.daocloud.io group.
@@ -53,6 +54,10 @@ func (c *TaskV1alpha1Client) Chunks() ChunkInterface {
 
 func (c *TaskV1alpha1Client) Multiparts() MultipartInterface {
 	return newMultiparts(c)
+}
+
+func (c *TaskV1alpha1Client) Runners() RunnerInterface {
+	return newRunners(c)
 }
 
 // NewForConfig creates a new TaskV1alpha1Client for the given config.

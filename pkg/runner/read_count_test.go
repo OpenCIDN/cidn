@@ -36,7 +36,7 @@ func TestSWMRCountCanBeCountedWhileANewReaderStarts(t *testing.T) {
 	counter := newSWMRCount(context.Background(), swmr)
 	done := make(chan error)
 	go func() {
-		_, err := io.Copy(io.Discard, counter.NewReader())
+		_, err := io.Copy(io.Discard, counter.NewReader(nil))
 		done <- err
 	}()
 	// The progress updater counts while an upload starts its reader.
