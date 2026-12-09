@@ -40,6 +40,17 @@ func (runnerAuthorizer) Authorize(ctx context.Context, a authorizer.Attributes) 
 	}
 
 	switch a.GetResource() {
+	case "runners":
+		// Runners report themselves: they register, renew their status and leave.
+		// The spec is the administrator's, as cordoning a runner is.
+		switch a.GetSubresource() {
+		case "":
+			if a.IsReadOnly() || a.GetVerb() == "create" || a.GetVerb() == "delete" {
+				return authorizer.DecisionAllow, "", nil
+			}
+		case "status":
+			return authorizer.DecisionAllow, "", nil
+		}
 	case "chunks", "bearers":
 		switch a.GetSubresource() {
 		case "":

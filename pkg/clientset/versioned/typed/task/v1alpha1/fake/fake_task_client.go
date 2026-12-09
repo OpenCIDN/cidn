@@ -44,6 +44,10 @@ func (c *FakeTaskV1alpha1) Multiparts() v1alpha1.MultipartInterface {
 	return newFakeMultiparts(c)
 }
 
+func (c *FakeTaskV1alpha1) Runners() v1alpha1.RunnerInterface {
+	return newFakeRunners(c)
+}
+
 // RESTClient returns a RESTClient that is used to communicate
 // with API server by this client implementation.
 func (c *FakeTaskV1alpha1) RESTClient() rest.Interface {

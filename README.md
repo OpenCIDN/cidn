@@ -34,10 +34,12 @@ Orchestrates the lifecycle of CIDN resources:
 - **Chunk Controller**: Handles chunk state transitions
 - **Bearer Controller**: Manages authentication tokens
 - **Release Controllers**: Cleanup and resource management
+- **Chunk Scheduler**: Assigns pending chunks to `Ready` runners within their capacity, in priority order, preferring the runner that downloads fastest from the chunk's source host. One in four assignments goes to the chunk waiting longest past 10 minutes, so lower priorities do not starve; a chunk assigned and not started within a minute is taken back, also when its runner is gone. Releases the chunks of a runner silent for 40s and marks it `Unknown` (time the scheduler itself was cut off from the apiserver does not count), and keeps a runner off a host that answered `429`
 
 ### 3. Runner
 Executes actual download/upload tasks:
-- Processes chunks assigned to it
+- Reports itself as a `Runner` resource with its capacity and a heartbeat, as a kubelet reports its Node
+- Watches and runs only the chunks the controller manager assigns to it
 - Handles HTTP requests with resume capability
 - Verifies checksums (SHA256)
 - Reports progress back to API server
@@ -144,6 +146,12 @@ Parameters:
 Key configuration options:
 - `--master`: API server endpoint
 - `--handler-name`: Unique name for this runner instance
+- `--concurrency` / `--light-concurrency`: Chunks run at once, with and without a destination
+- `--heartbeat-duration`: Interval between heartbeats (default 10s, at most 13s: a runner silent for 40s counts as gone)
+- `--update-duration`: Interval between progress updates of running chunks (default 5s)
+- `--bandwidth`: Bytes per second the runner can download, like `100Mi`; the scheduler stops assigning transfers to a runner using 90% of it
+
+Each runner reports a `Runner` resource: capacity, heartbeat, throughput and the hosts it talks to. Set `spec.unschedulable: true` on it to stop new assignments, like cordoning a node. Unlike a node, the cordon lasts only as long as that runner process: a runner deletes its `Runner` when it exits, and its default name includes its start time, so a restarted runner registers a new, schedulable one.
 
 Example:
 ```bash

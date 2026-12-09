@@ -29,9 +29,40 @@ const (
 	chunkByBlobIndex = "chunkByBlob"
 	// chunkByBearerIndex indexes chunks by spec.bearerName.
 	chunkByBearerIndex = "chunkByBearer"
+	// chunkByHandlerIndex indexes the chunks not done by status.handlerName: a
+	// chunk done keeps its handler until it is deleted, and holds nothing.
+	chunkByHandlerIndex = "chunkByHandler"
+	// chunkQueuedIndex holds, under chunkQueuedValue, the pending chunks nobody
+	// holds, and under chunkAssignedValue those assigned to a runner and not started.
+	chunkQueuedIndex   = "chunkQueued"
+	chunkQueuedValue   = "queued"
+	chunkAssignedValue = "assigned"
 )
 
 var chunkIndexers = cache.Indexers{
+	chunkQueuedIndex: func(obj interface{}) ([]string, error) {
+		chunk, ok := obj.(*v1alpha1.Chunk)
+		if !ok || chunk.Status.Phase != v1alpha1.ChunkPhasePending {
+			return nil, nil
+		}
+		if chunk.Status.HandlerName == "" {
+			return []string{chunkQueuedValue}, nil
+		}
+		return []string{chunkAssignedValue}, nil
+	},
+	chunkByHandlerIndex: func(obj interface{}) ([]string, error) {
+		chunk, ok := obj.(*v1alpha1.Chunk)
+		if !ok {
+			return nil, nil
+		}
+		switch chunk.Status.Phase {
+		case v1alpha1.ChunkPhasePending, v1alpha1.ChunkPhaseRunning, v1alpha1.ChunkPhaseUnknown:
+			if name := chunk.Status.HandlerName; name != "" {
+				return []string{name}, nil
+			}
+		}
+		return nil, nil
+	},
 	chunkByBlobIndex: func(obj interface{}) ([]string, error) {
 		chunk, ok := obj.(*v1alpha1.Chunk)
 		if !ok {

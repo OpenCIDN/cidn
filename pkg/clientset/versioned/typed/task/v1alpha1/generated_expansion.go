@@ -25,3 +25,5 @@ type BlobExpansion interface{}
 type ChunkExpansion interface{}
 
 type MultipartExpansion interface{}
+
+type RunnerExpansion interface{}

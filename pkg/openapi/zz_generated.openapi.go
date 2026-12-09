@@ -51,6 +51,12 @@ func GetOpenAPIDefinitions(ref common.ReferenceCallback) map[string]common.OpenA
 		"github.com/OpenCIDN/cidn/pkg/apis/task/v1alpha1.Condition":         schema_pkg_apis_task_v1alpha1_Condition(ref),
 		"github.com/OpenCIDN/cidn/pkg/apis/task/v1alpha1.Multipart":         schema_pkg_apis_task_v1alpha1_Multipart(ref),
 		"github.com/OpenCIDN/cidn/pkg/apis/task/v1alpha1.MultipartList":     schema_pkg_apis_task_v1alpha1_MultipartList(ref),
+		"github.com/OpenCIDN/cidn/pkg/apis/task/v1alpha1.Runner":            schema_pkg_apis_task_v1alpha1_Runner(ref),
+		"github.com/OpenCIDN/cidn/pkg/apis/task/v1alpha1.RunnerHostStatus":  schema_pkg_apis_task_v1alpha1_RunnerHostStatus(ref),
+		"github.com/OpenCIDN/cidn/pkg/apis/task/v1alpha1.RunnerList":        schema_pkg_apis_task_v1alpha1_RunnerList(ref),
+		"github.com/OpenCIDN/cidn/pkg/apis/task/v1alpha1.RunnerSpec":        schema_pkg_apis_task_v1alpha1_RunnerSpec(ref),
+		"github.com/OpenCIDN/cidn/pkg/apis/task/v1alpha1.RunnerStatus":      schema_pkg_apis_task_v1alpha1_RunnerStatus(ref),
+		"github.com/OpenCIDN/cidn/pkg/apis/task/v1alpha1.RunnerThroughput":  schema_pkg_apis_task_v1alpha1_RunnerThroughput(ref),
 		"github.com/OpenCIDN/cidn/pkg/apis/task/v1alpha1.UploadEtags":       schema_pkg_apis_task_v1alpha1_UploadEtags(ref),
 		"k8s.io/apimachinery/pkg/apis/meta/v1.APIGroup":                     schema_pkg_apis_meta_v1_APIGroup(ref),
 		"k8s.io/apimachinery/pkg/apis/meta/v1.APIGroupList":                 schema_pkg_apis_meta_v1_APIGroupList(ref),
@@ -1447,6 +1453,299 @@ func schema_pkg_apis_task_v1alpha1_MultipartList(ref common.ReferenceCallback) c
 		},
 		Dependencies: []string{
 			"github.com/OpenCIDN/cidn/pkg/apis/task/v1alpha1.Multipart", "k8s.io/apimachinery/pkg/apis/meta/v1.ListMeta"},
+	}
+}
+
+func schema_pkg_apis_task_v1alpha1_Runner(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "Runner is a chunk runner reporting itself, so a controller can assign chunks to it.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"kind": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Kind is a string value representing the REST resource this object represents. Servers may infer this from the endpoint the client submits requests to. Cannot be updated. In CamelCase. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"apiVersion": {
+						SchemaProps: spec.SchemaProps{
+							Description: "APIVersion defines the versioned schema of this representation of an object. Servers should convert recognized schemas to the latest internal value, and may reject unrecognized values. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"metadata": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Standard list metadata. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#metadata",
+							Default:     map[string]interface{}{},
+							Ref:         ref("k8s.io/apimachinery/pkg/apis/meta/v1.ObjectMeta"),
+						},
+					},
+					"spec": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Spec holds what an administrator sets on the runner.",
+							Default:     map[string]interface{}{},
+							Ref:         ref("github.com/OpenCIDN/cidn/pkg/apis/task/v1alpha1.RunnerSpec"),
+						},
+					},
+					"status": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Status holds status for the Runner",
+							Default:     map[string]interface{}{},
+							Ref:         ref("github.com/OpenCIDN/cidn/pkg/apis/task/v1alpha1.RunnerStatus"),
+						},
+					},
+				},
+				Required: []string{"spec"},
+			},
+		},
+		Dependencies: []string{
+			"github.com/OpenCIDN/cidn/pkg/apis/task/v1alpha1.RunnerSpec", "github.com/OpenCIDN/cidn/pkg/apis/task/v1alpha1.RunnerStatus", "k8s.io/apimachinery/pkg/apis/meta/v1.ObjectMeta"},
+	}
+}
+
+func schema_pkg_apis_task_v1alpha1_RunnerHostStatus(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "RunnerHostStatus is what a runner does with one host.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"host": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Host is the host, with its port if the URLs name one.",
+							Default:     "",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"direction": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Direction tells whether the runner downloads from or uploads to the host.",
+							Default:     "",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"throughput": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Throughput is the bytes per second transferred with the host, smoothed.",
+							Type:        []string{"integer"},
+							Format:      "int64",
+						},
+					},
+					"throttledUntil": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ThrottledUntil is when the host, having answered 429 Too Many Requests, is expected to take the runner's requests again.",
+							Ref:         ref("k8s.io/apimachinery/pkg/apis/meta/v1.Time"),
+						},
+					},
+				},
+				Required: []string{"host", "direction"},
+			},
+		},
+		Dependencies: []string{
+			"k8s.io/apimachinery/pkg/apis/meta/v1.Time"},
+	}
+}
+
+func schema_pkg_apis_task_v1alpha1_RunnerList(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "RunnerList contains a list of Runner",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"kind": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Kind is a string value representing the REST resource this object represents. Servers may infer this from the endpoint the client submits requests to. Cannot be updated. In CamelCase. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"apiVersion": {
+						SchemaProps: spec.SchemaProps{
+							Description: "APIVersion defines the versioned schema of this representation of an object. Servers should convert recognized schemas to the latest internal value, and may reject unrecognized values. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"metadata": {
+						SchemaProps: spec.SchemaProps{
+							Default: map[string]interface{}{},
+							Ref:     ref("k8s.io/apimachinery/pkg/apis/meta/v1.ListMeta"),
+						},
+					},
+					"items": {
+						SchemaProps: spec.SchemaProps{
+							Type: []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Default: map[string]interface{}{},
+										Ref:     ref("github.com/OpenCIDN/cidn/pkg/apis/task/v1alpha1.Runner"),
+									},
+								},
+							},
+						},
+					},
+				},
+				Required: []string{"items"},
+			},
+		},
+		Dependencies: []string{
+			"github.com/OpenCIDN/cidn/pkg/apis/task/v1alpha1.Runner", "k8s.io/apimachinery/pkg/apis/meta/v1.ListMeta"},
+	}
+}
+
+func schema_pkg_apis_task_v1alpha1_RunnerSpec(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "RunnerSpec defines the specification for Runner.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"unschedulable": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Unschedulable keeps a controller from assigning new chunks to the runner, like a cordoned node.",
+							Type:        []string{"boolean"},
+							Format:      "",
+						},
+					},
+				},
+			},
+		},
+	}
+}
+
+func schema_pkg_apis_task_v1alpha1_RunnerStatus(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "RunnerStatus holds status for the Runner",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"phase": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Phase represents the current phase of the runner.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"version": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Version is the runner's version.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"capacity": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Capacity is how many chunks the runner runs at once, keyed by RunnerCapacityChunks and RunnerCapacityLightChunks.",
+							Type:        []string{"object"},
+							AdditionalProperties: &spec.SchemaOrBool{
+								Allows: true,
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Default: 0,
+										Type:    []string{"integer"},
+										Format:  "int64",
+									},
+								},
+							},
+						},
+					},
+					"heartbeatTime": {
+						SchemaProps: spec.SchemaProps{
+							Description: "HeartbeatTime is the last time the runner reported itself.",
+							Ref:         ref("k8s.io/apimachinery/pkg/apis/meta/v1.Time"),
+						},
+					},
+					"throughput": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Throughput is how fast the runner transferred lately.",
+							Default:     map[string]interface{}{},
+							Ref:         ref("github.com/OpenCIDN/cidn/pkg/apis/task/v1alpha1.RunnerThroughput"),
+						},
+					},
+					"hosts": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-type": "atomic",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "Hosts is what the runner does with the hosts it talked to lately, the busiest and the throttled ones first, at most a few dozen.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Default: map[string]interface{}{},
+										Ref:     ref("github.com/OpenCIDN/cidn/pkg/apis/task/v1alpha1.RunnerHostStatus"),
+									},
+								},
+							},
+						},
+					},
+					"conditions": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-map-keys": []interface{}{
+									"type",
+								},
+								"x-kubernetes-list-type":       "map",
+								"x-kubernetes-patch-merge-key": "type",
+								"x-kubernetes-patch-strategy":  "merge",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "Conditions holds conditions for the Runner.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Default: map[string]interface{}{},
+										Ref:     ref("github.com/OpenCIDN/cidn/pkg/apis/task/v1alpha1.Condition"),
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		Dependencies: []string{
+			"github.com/OpenCIDN/cidn/pkg/apis/task/v1alpha1.Condition", "github.com/OpenCIDN/cidn/pkg/apis/task/v1alpha1.RunnerHostStatus", "github.com/OpenCIDN/cidn/pkg/apis/task/v1alpha1.RunnerThroughput", "k8s.io/apimachinery/pkg/apis/meta/v1.Time"},
+	}
+}
+
+func schema_pkg_apis_task_v1alpha1_RunnerThroughput(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "RunnerThroughput is how fast a runner transfers, in bytes per second.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"ingress": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Ingress is the bytes per second downloaded from sources.",
+							Type:        []string{"integer"},
+							Format:      "int64",
+						},
+					},
+					"egress": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Egress is the bytes per second uploaded to destinations.",
+							Type:        []string{"integer"},
+							Format:      "int64",
+						},
+					},
+				},
+			},
+		},
 	}
 }
 

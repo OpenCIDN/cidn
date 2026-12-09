@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 
 	"github.com/OpenCIDN/cidn/pkg/clientset/versioned"
 	"github.com/OpenCIDN/cidn/pkg/informers/externalversions"
@@ -29,6 +30,7 @@ type ControllerManager struct {
 	bearerController  *BearerController
 	blobController    *BlobController
 	releaseController *ReleaseController
+	chunkScheduler    *ChunkSchedulerController
 
 	sharedInformerFactory externalversions.SharedInformerFactory
 }
@@ -55,7 +57,14 @@ func NewControllerManager(handlerName string, client *versioned.Clientset, s3 ma
 		users,
 	)
 
+	chunkScheduler := NewChunkSchedulerController(
+		handlerName,
+		client,
+		sharedInformerFactory,
+	)
+
 	return &ControllerManager{
+		chunkScheduler:        chunkScheduler,
 		blobController:        blobController,
 		releaseController:     releaseController,
 		bearerController:      bearerController,
@@ -63,18 +72,14 @@ func NewControllerManager(handlerName string, client *versioned.Clientset, s3 ma
 	}, nil
 }
 
+// Shutdown shuts every controller down, even after one fails, as each hands back
+// what it holds.
 func (c *ControllerManager) Shutdown(ctx context.Context) error {
-	err := c.bearerController.Shutdown(ctx)
-	if err != nil {
-		return err
-	}
-
-	err = c.blobController.Shutdown(ctx)
-	if err != nil {
-		return err
-	}
-
-	return nil
+	return errors.Join(
+		c.chunkScheduler.Shutdown(ctx),
+		c.bearerController.Shutdown(ctx),
+		c.blobController.Shutdown(ctx),
+	)
 }
 
 func (c *ControllerManager) Start(ctx context.Context) error {
@@ -89,6 +94,11 @@ func (c *ControllerManager) Start(ctx context.Context) error {
 	}
 
 	err = c.bearerController.Start(ctx)
+	if err != nil {
+		return err
+	}
+
+	err = c.chunkScheduler.Start(ctx)
 	if err != nil {
 		return err
 	}

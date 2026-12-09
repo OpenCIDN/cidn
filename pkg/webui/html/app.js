@@ -522,22 +522,68 @@ function renderSummary() {
     }
 }
 
+// runnerRank puts runners that take chunks first and lost ones last.
+const RUNNER_RANK = { Ready: 0, '': 0, Draining: 1, Unknown: 2 };
+const runnerRank = r => (RUNNER_RANK[r.phase || ''] ?? 1) + (r.unschedulable && r.phase === 'Ready' ? 1 : 0);
+
+// runnerState is the label of a runner's phase, or '' for a runner too old to report itself.
+function runnerState(r) {
+    if (!r.phase) return '';
+    if (r.phase === 'Ready' && r.unschedulable) return 'Cordoned';
+    return r.phase;
+}
+
+function runnerTitle(r) {
+    const lines = [r.name];
+    if (!r.phase) {
+        lines.push('Reports no Runner object (older runner); claims chunks itself');
+    } else {
+        lines.push('Phase: ' + r.phase + (r.unschedulable ? ' (unschedulable)' : ''));
+        if (r.phase === 'Unknown') lines.push('Stopped reporting itself; its chunks were handed back');
+        if (r.capacity) lines.push(`Capacity: ${r.capacity} chunks` + (r.lightCapacity ? `, ${r.lightCapacity} light` : ', light chunks shared'));
+        if (r.bandwidth) lines.push(`Bandwidth: ${fmtBytes(r.bandwidth)}/s, using ${Math.round(r.speed / r.bandwidth * 100)}%`);
+        if (r.upload) lines.push(`Upload: ${fmtBytes(r.upload)}/s`);
+        for (const h of r.hosts || []) {
+            let line = `  ${h.upload ? '↑' : '↓'} ${h.host}: ${fmtBytes(h.speed || 0)}/s`;
+            if (h.throttled > Date.now()) line += `, throttled for ${fmtSpan((h.throttled - Date.now()) / 1000)}`;
+            lines.push(line);
+        }
+        if (r.version) lines.push('Version: ' + r.version);
+        if (r.heartbeat) lines.push(`Last heartbeat: ${new Date(r.heartbeat).toLocaleString()} (${fmtSpan((Date.now() - r.heartbeat) / 1000)} ago)`);
+    }
+    lines.push(state.handlers.includes(r.name) ? 'Click to remove filter' : 'Click to filter by ' + r.name);
+    return lines.join('\n');
+}
+
 function renderRunners() {
-    const runners = [...((facets && facets.global.runners) || [])].sort((a, b) => b.speed - a.speed || (a.name < b.name ? -1 : 1));
-    let speed = 0, running = 0;
-    for (const r of runners) { speed += r.speed; running += r.running; }
+    const runners = [...((facets && facets.global.runners) || [])].sort((a, b) =>
+        runnerRank(a) - runnerRank(b) || b.speed - a.speed || (a.name < b.name ? -1 : 1));
+    let speed = 0, running = 0, lost = 0;
+    for (const r of runners) {
+        speed += r.speed;
+        running += r.running;
+        if (r.phase === 'Unknown') lost++;
+    }
     els.runners.hidden = runners.length === 0;
-    els.runnersSummary.innerHTML = `Runners <b>${runners.length}</b><span class="wide"> · ${running} running</span> · <span class="speed">↓ <b>${fmtBytes(speed)}/s</b></span>`;
+    els.runnersSummary.innerHTML = `Runners <b>${runners.length}</b>` +
+        (lost ? ` · <span class="runner-lost"><b>${lost}</b> unknown</span>` : '') +
+        `<span class="wide"> · ${running} running</span> · <span class="speed">↓ <b>${fmtBytes(speed)}/s</b></span>`;
     const max = Math.max(1, ...runners.map(r => r.speed));
     els.runnerRows.replaceChildren(...runners.map(r => {
         const tr = el('tr');
         tr.classList.toggle('on', state.handlers.includes(r.name));
+        const st = runnerState(r);
+        tr.dataset.phase = st;
+        const name = el('td', 'rname');
+        name.append(el('span', '', r.name));
+        if (st) name.append(el('span', 'rphase', st));
+        if ((r.hosts || []).some(h => h.throttled > Date.now())) name.append(el('span', 'rphase rthrottled', 'Throttled'));
         const bar = el('div', 'rbar');
         bar.style.width = (r.speed / max * 100).toFixed(1) + '%';
         const sp = el('td', 'speed');
-        sp.append(el('span', '', fmtBytes(r.speed) + '/s'), bar);
-        tr.append(el('td', 'rname', r.name), el('td', '', String(r.running)), sp);
-        tr.title = state.handlers.includes(r.name) ? 'Remove filter' : 'Filter by ' + r.name;
+        sp.append(el('span', '', fmtBytes(r.speed) + '/s' + (r.bandwidth ? ' / ' + fmtBytes(r.bandwidth) + '/s' : '')), bar);
+        tr.append(name, el('td', '', r.capacity ? `${r.running} / ${r.capacity}` : String(r.running)), sp);
+        tr.title = runnerTitle(r);
         tr.onclick = () => {
             state.handlers = state.handlers.includes(r.name)
                 ? state.handlers.filter(v => v !== r.name)

@@ -61,6 +61,8 @@ func (f *sharedInformerFactory) ForResource(resource schema.GroupVersionResource
 		return &genericInformer{resource: resource.GroupResource(), informer: f.Task().V1alpha1().Chunks().Informer()}, nil
 	case v1alpha1.SchemeGroupVersion.WithResource("multiparts"):
 		return &genericInformer{resource: resource.GroupResource(), informer: f.Task().V1alpha1().Multiparts().Informer()}, nil
+	case v1alpha1.SchemeGroupVersion.WithResource("runners"):
+		return &genericInformer{resource: resource.GroupResource(), informer: f.Task().V1alpha1().Runners().Informer()}, nil
 
 	}
 
