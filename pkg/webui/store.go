@@ -351,7 +351,6 @@ type facetValue struct {
 }
 
 type facets struct {
-	Total      int                       `json:"total"`
 	Kinds      map[string]int            `json:"kinds"`
 	Phases     map[string]map[string]int `json:"phases"`
 	Tags       []facetValue              `json:"tags"`
@@ -370,7 +369,6 @@ type facets struct {
 // facetsJSON returns the global facets. s.mu must be held.
 func (s *Store) facetsJSON() []byte {
 	f := facets{
-		Total:         len(s.entries),
 		Kinds:         make(map[string]int, len(s.kindCount)),
 		Phases:        make(map[string]map[string]int, len(s.phaseCount)),
 		Tags:          s.tags.topValues(),

@@ -45,7 +45,7 @@ const getText = path => fetch(apiURL(path)).then(r => {
 });
 const getJSON = path => getText(path).then(JSON.parse);
 const els = {
-    list: $('list'), empty: $('empty'), conn: $('conn'), summary: $('summary'), views: $('views'),
+    list: $('list'), empty: $('empty'), conn: $('conn'), views: $('views'),
     phaseTabs: $('phase-tabs'), kinds: $('kinds'), q: $('q'), tagSelect: $('tag-select'),
     handlerSelect: $('handler-select'), sourceSelect: $('source-select'), codeSelect: $('code-select'), retried: $('retried'),
     runnerStates: $('runner-states'), runnerGrid: $('runner-grid'), runnerEmpty: $('runner-empty'),
@@ -847,23 +847,7 @@ function renderList() {
     }
 }
 
-// ---------- Summary, facets and filter bar ----------
-function renderSummary() {
-    let html = '';
-    if (facets) {
-        html = `<span>Total <b>${facets.global.total.toLocaleString()}</b></span>`;
-        const rs = facets.global.runnerSummary;
-        if (rs && rs.total) {
-            html += `<a href="#" class="runner-sum" title="${rs.total} runners, ${rs.running} chunks running: open the Runners view">` +
-                `<span class="speed">↓ <b>${fmtBytes(rs.speed)}/s</b></span></a>`;
-        }
-    }
-    if (els.summary._html !== html) {
-        els.summary._html = html;
-        els.summary.innerHTML = html;
-    }
-}
-
+// ---------- Facets and filter bar ----------
 // ---------- Runners ----------
 const runnerId = name => 'runner:' + name;
 const RUNNER_STATUS_TEXT = {
@@ -1153,15 +1137,41 @@ function openRunner(name) {
     filtersChanged();
 }
 
-// renderViewCounts shows how much each view holds, on its tab.
-function renderViewCounts() {
-    const kinds = facets.global.kinds || {};
-    const viewCounts = {
-        items: (kinds.blob || 0) + (kinds.chunk || 0), groups: kinds.group || 0,
-        runners: (facets.global.runnerSummary || {}).total || 0,
+// VIEW_TITLES is what each view tab says of itself before the figures of the view.
+const VIEW_TITLES = {};
+for (const b of els.views.querySelectorAll('button')) VIEW_TITLES[b.dataset.view] = b.title;
+
+// renderViewTabs shows on each view tab what the view holds: how many entries and how
+// many of them run, or how many runners and how fast they download.
+function renderViewTabs() {
+    const g = facets.global;
+    const kinds = g.kinds || {};
+    const phases = g.phases || {};
+    const running = kind => (phases[kind] || {}).Running || 0;
+    const rs = g.runnerSummary || {};
+    const tabs = {
+        items: { total: (kinds.blob || 0) + (kinds.chunk || 0), running: running('blob') + running('chunk'), what: 'blobs and chunks' },
+        groups: { total: kinds.group || 0, running: running('group'), what: 'groups' },
+        runners: { total: rs.total || 0 },
     };
     for (const b of els.views.querySelectorAll('button')) {
-        setText(b.querySelector('.count'), viewCounts[b.dataset.view].toLocaleString());
+        const view = b.dataset.view;
+        const t = tabs[view];
+        setText(b.querySelector('.count'), t.total.toLocaleString());
+        let title;
+        if (view === 'runners') {
+            const speed = b.querySelector('.speed');
+            speed.hidden = !t.total;
+            setText(speed, '↓ ' + fmtBytes(rs.speed || 0) + '/s');
+            title = `${t.total.toLocaleString()} runners, ${(rs.running || 0).toLocaleString()} chunks running, ↓ ${fmtBytes(rs.speed || 0)}/s`;
+            if (rs.upload) title += ` ↑ ${fmtBytes(rs.upload)}/s`;
+        } else {
+            const live = b.querySelector('.live');
+            live.hidden = !t.running;
+            setText(live.querySelector('.n'), t.running.toLocaleString());
+            title = `${t.running.toLocaleString()} running of ${t.total.toLocaleString()} ${t.what}`;
+        }
+        setTitle(b, `${VIEW_TITLES[view]}\n${title}`);
     }
 }
 
@@ -1174,7 +1184,7 @@ function renderFacets() {
         b.querySelector('.count').textContent = n.toLocaleString();
     }
     const kinds = facets.global.kinds || {};
-    renderViewCounts();
+    renderViewTabs();
     for (const b of els.kinds.querySelectorAll('button')) {
         b.querySelector('.count').textContent = (kinds[b.dataset.kind] || 0).toLocaleString();
     }
@@ -1371,7 +1381,6 @@ function flushRender() {
         }
         renderList();
     }
-    renderSummary();
     renderResultInfo();
     if (selectedId && !els.drawer.hidden) renderDrawer(false);
 }
@@ -2059,7 +2068,7 @@ function connect() {
         if (!f.global && last) f.global = last.global;
         if (!f.global) return;
         if (staging) { stagingFacets = f; return; }
-        facets = f; renderFacets(); renderSummary();
+        facets = f; renderFacets();
     }));
     // The runner summary changes with every tick of a busy runner; the other facets do not.
     src.addEventListener('SUMMARY', json(sum => {
@@ -2067,7 +2076,7 @@ function connect() {
         if (!f) return;
         f.global.runnerSummary = sum;
         if (staging) return;
-        renderViewCounts(); renderSummary();
+        renderViewTabs();
     }));
     src.addEventListener('RUNNERS', json(list => {
         list = prepareRunners(list);
@@ -2138,12 +2147,6 @@ els.phaseTabs.addEventListener('click', ev => {
 els.views.addEventListener('click', ev => {
     const b = ev.target.closest('button');
     if (b) setView(b.dataset.view);
-});
-
-els.summary.addEventListener('click', ev => {
-    if (!ev.target.closest('.runner-sum')) return;
-    ev.preventDefault();
-    setView('runners');
 });
 
 els.runnerGrid.addEventListener('click', ev => {

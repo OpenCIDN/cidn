@@ -49,11 +49,14 @@
     <header class="topbar">
         <div class="brand">CIDN</div>
         <nav class="views" id="views" role="tablist" aria-label="View">
-            <button type="button" role="tab" data-view="items" title="Blobs and Chunks">Items <span class="count"></span></button>
-            <button type="button" role="tab" data-view="groups" title="Groups, each aggregating its members">Groups <span class="count"></span></button>
-            <button type="button" role="tab" data-view="runners" title="Runners: their state, load, throughput and hosts">Runners <span class="count"></span></button>
+            <button type="button" role="tab" data-view="items" title="Blobs and Chunks">Items <span class="live" hidden><svg class="ico">
+                        <use href="#icon-Running"></use>
+                    </svg><span class="n"></span></span><span class="count"></span></button>
+            <button type="button" role="tab" data-view="groups" title="Groups, each aggregating its members">Groups <span class="live" hidden><svg class="ico">
+                        <use href="#icon-Running"></use>
+                    </svg><span class="n"></span></span><span class="count"></span></button>
+            <button type="button" role="tab" data-view="runners" title="Runners: their state, load, throughput and hosts">Runners <span class="count"></span><span class="speed" hidden></span></button>
         </nav>
-        <div class="summary" id="summary"></div>
         <span class="conn" id="conn" role="status" data-state="connecting">connecting</span>
     </header>
 
