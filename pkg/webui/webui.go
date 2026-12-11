@@ -152,7 +152,7 @@ func (h *hub) start() *run {
 
 	blobInformer := informers.NewBlobInformer(h.client, 0, cache.Indexers{})
 	_ = blobInformer.SetTransform(trimBlob)
-	_, _ = blobInformer.AddEventHandler(storeHandler(r.store, func(obj any) (string, *Entry, bool) {
+	blobsStored, _ := blobInformer.AddEventHandler(storeHandler(r.store, func(obj any) (string, *Entry, bool) {
 		blob, ok := obj.(*v1alpha1.Blob)
 		if !ok {
 			return "", nil, false
@@ -162,7 +162,7 @@ func (h *hub) start() *run {
 
 	chunkInformer := informers.NewChunkInformer(h.client, 0, cache.Indexers{})
 	_ = chunkInformer.SetTransform(trimChunk)
-	_, _ = chunkInformer.AddEventHandler(storeHandler(r.store, func(obj any) (string, *Entry, bool) {
+	chunksStored, _ := chunkInformer.AddEventHandler(storeHandler(r.store, func(obj any) (string, *Entry, bool) {
 		chunk, ok := obj.(*v1alpha1.Chunk)
 		if !ok {
 			return "", nil, false
@@ -209,7 +209,10 @@ func (h *hub) start() *run {
 	go chunkInformer.RunWithContext(ctx)
 	go runnerInformer.RunWithContext(ctx)
 	go func() {
-		if cache.WaitForCacheSync(ctx.Done(), blobInformer.HasSynced, chunkInformer.HasSynced) {
+		// Synced once the handlers have put what was listed in the Store, which is
+		// after the informers have it in their caches: a client served between the
+		// two would get a snapshot with part of it, or none.
+		if cache.WaitForCacheSync(ctx.Done(), blobsStored.HasSynced, chunksStored.HasSynced) {
 			close(r.synced)
 		}
 	}()
