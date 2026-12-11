@@ -245,6 +245,29 @@ func TestBlobWithoutSkipHeadStartsWithAHeadOfItsFirstSource(t *testing.T) {
 	}
 }
 
+// A chunk left under the blob's name by an earlier blob checks another content.
+func TestOneChunkBlobReplacesTheChunkOfAnotherContent(t *testing.T) {
+	blob := newTestBlob()
+	blob.Spec.ChunksNumber = 1
+	blob.Spec.ContentSha256 = "new"
+	blob.Status.Total = 30
+	stale := newTestChunk(buildFullChunkName(blob.Name), blob, v1alpha1.ChunkPhaseSucceeded)
+	stale.Spec.Sha256 = "old"
+	c, client := newTestToChunkController(t, newTestStorage(t), blob, stale)
+
+	if err := c.toOneChunk(context.Background(), blob); err != nil {
+		t.Fatal(err)
+	}
+
+	chunk, err := client.TaskV1alpha1().Chunks().Get(context.Background(), stale.Name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if chunk.Spec.Sha256 != "new" || chunk.Status.Phase != v1alpha1.ChunkPhasePending {
+		t.Errorf("chunk checks sha256 %q in phase %s, want a new chunk checking %q", chunk.Spec.Sha256, chunk.Status.Phase, "new")
+	}
+}
+
 func chunkNames(t *testing.T, client *fake.Clientset) []string {
 	t.Helper()
 	list, err := client.TaskV1alpha1().Chunks().List(context.Background(), metav1.ListOptions{})
