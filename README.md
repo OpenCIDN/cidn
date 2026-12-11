@@ -104,14 +104,27 @@ go build -o bin/webui ./cmd/webui
 
 The API server requires:
 - `--etcd-servers`: etcd endpoints for storage
-- `--authentication-token-webhook-config-file`: Authentication configuration
-- `--authorization-mode`: Authorization mode (RBAC, Webhook, etc.)
+- `--user`: A user of the API, as `name:password,group`; give it once for each user, at least once. Clients authenticate with HTTP Basic, as in `--master=https://name:password@apiserver:6443`
+
+The group of a user decides what it may do:
+
+| Group | For | May |
+| --- | --- | --- |
+| `cidn:controller-manager` | Controller managers and administrators | Everything |
+| `cidn:runner` | Runners | Read chunks and bearers and write their status; register, report and delete `Runner` objects |
+| `cidn:viewer` | The Web UI | Read blobs, chunks and runners |
+
+Other options:
+- `--secure-port`: HTTPS port to listen on (default 6443)
 
 Example:
 ```bash
 ./apiserver \
   --etcd-servers=http://etcd:2379 \
-  --secure-port=6443
+  --secure-port=6443 \
+  --user=admin:admin-pwd,cidn:controller-manager \
+  --user=runner:runner-pwd,cidn:runner \
+  --user=viewer:viewer-pwd,cidn:viewer
 ```
 
 ### Controller Manager
@@ -119,7 +132,7 @@ Example:
 Key configuration options:
 - `--master`: API server endpoint
 - `--storage-url`: Storage backend URLs (can specify multiple)
-- `--user`: User credentials for API access
+- `--user`: Credentials for the token endpoints of sources, as `name:password,host[,host...]`; a `Bearer` whose URL is on one of the hosts is fetched with them
 
 Example:
 ```bash
