@@ -363,3 +363,60 @@ func TestGroupNameWithSlashes(t *testing.T) {
 		t.Fatalf("members = %+v", members)
 	}
 }
+
+// A chunk names the Blob it is a part of, so that the client can list it with that Blob.
+func TestChunkEntryNamesItsBlob(t *testing.T) {
+	chunk := &v1alpha1.Chunk{ObjectMeta: metav1.ObjectMeta{
+		Name: "blob:part:a:1:0-9",
+		Annotations: map[string]string{
+			blobNameAnnotation:                  "a",
+			v1alpha1.WebuiDisplayNameAnnotation: "Part 1/2 of image-a",
+		},
+	}}
+	e := chunkToEntry(chunk)
+	if e == nil || e.Parent != "blob:a" {
+		t.Fatalf("entry = %+v, want parent blob:a", e)
+	}
+
+	delete(chunk.Annotations, blobNameAnnotation)
+	if e := chunkToEntry(chunk); e == nil || e.Parent != "" {
+		t.Fatalf("entry = %+v, want no parent", e)
+	}
+
+	a, b := &Entry{ID: "chunk:x", Parent: "blob:a"}, &Entry{ID: "chunk:x", Parent: "blob:b"}
+	if sameContent(a, b) {
+		t.Fatal("entries of different blobs are the same content")
+	}
+}
+
+// An entry is fetched by id whatever the filters of the stream; ids hold slashes
+// and colons, so the id is a query parameter.
+func TestEntryByID(t *testing.T) {
+	const name = "docker.io/library/nginx:1.0"
+	client := fake.NewSimpleClientset(testBlob(name, "image-a", "", v1alpha1.BlobPhaseRunning))
+	h := newHub(client, Options{UpdateInterval: 20 * time.Millisecond, IdleTimeout: 0})
+	srv := httptest.NewServer(h.handler())
+	defer srv.Close()
+
+	resp, err := http.Get(srv.URL + "/api/entry?id=" + url.QueryEscape("blob:"+name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var e Entry
+	if err := json.NewDecoder(resp.Body).Decode(&e); err != nil {
+		t.Fatal(err)
+	}
+	if e.ID != "blob:"+name || e.Name != "image-a" {
+		t.Fatalf("entry = %+v", e)
+	}
+
+	missing, err := http.Get(srv.URL + "/api/entry?id=blob:nope")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer missing.Body.Close()
+	if missing.StatusCode != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404", missing.StatusCode)
+	}
+}

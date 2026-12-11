@@ -48,7 +48,12 @@ const els = {
     resultInfo: $('result-info'), filters: $('filters'),
     drawer: $('drawer'), dTitle: $('d-title'), dIcon: $('d-icon'), dBody: $('d-body'), dClose: $('d-close'),
 };
-const ROW_H = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--row-h')) || 64;
+const cssPx = (name, fallback) => parseFloat(getComputedStyle(document.documentElement).getPropertyValue(name)) || fallback;
+// Rows take a slot each: an entry of its own a tall one, a chunk listed with its blob a
+// short one. The gap after an entry, or after the last chunk of a blob, is part of the slot.
+const ROW_H = cssPx('--row-h', 64);
+const SUB_H = cssPx('--sub-h', 32);
+const ROW_GAP = cssPx('--row-gap', 6);
 
 // ---------- Filter state (mirrored in the URL) ----------
 const state = {
@@ -144,6 +149,10 @@ function writeURL() {
 const items = new Map();      // id -> entry
 const speeds = new Map();     // id -> {p, t, speed, eta}
 let order = [];               // sorted ids
+let rows = [];                // the list as laid out: see layoutRows
+const rowIndex = new Map();   // id -> index in rows
+const collapsed = new Set();  // ids of the blobs whose chunks are folded away
+const ghosts = new Map();     // blob id -> the stand-in heading the chunks of a blob not listed
 let needSort = false;
 let facets = null;
 let ready = false;
@@ -246,6 +255,91 @@ function sortOrder() {
     arr.sort((a, b) => a.k < b.k ? -dir : a.k > b.k ? dir : a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
     order = arr.map(x => x.id);
     needSort = false;
+    layoutRows();
+}
+
+// Chunks are listed with the blob they are parts of, unless only chunks are asked for:
+// then the list is flat and every chunk sorts on its own.
+const nestsChunks = () => state.view === 'items' && !(state.kinds.size === 1 && state.kinds.has('chunk'));
+
+// A chunk is named "Part 03/12 of <blob>" (partDisplayName in the controller).
+const PART_NAME = /^(Part \d+(?:\/\d+)?) of (.+)$/s;
+// partLabel is how a chunk is named under its blob, which already says the rest.
+const partLabel = name => (PART_NAME.exec(name) || [0, name])[1];
+
+// ghostOf returns the stand-in for a blob that is not listed and whose chunks are: the
+// filters left the blob out, or it has no display name. The same object is returned as
+// long as it reads the same, so that rows showing it are not filled again.
+function ghostOf(id, first) {
+    const m = PART_NAME.exec(first.name);
+    const name = m ? m[2] : id.replace(/^blob:/, '');
+    const group = first.group || '';
+    let g = ghosts.get(id);
+    if (!g || g.name !== name || g.group !== group) {
+        g = { id, kind: 'blob', ghost: true, name, group, phase: '', updated: 0 };
+        ghosts.set(id, g);
+    }
+    return g;
+}
+
+// layoutRows turns the sorted ids into the rows of the list. A blob is followed by its
+// chunks, in part order, and reads as one box with them:
+//
+//   solo   an entry of its own
+//   head   a blob listed with chunks; open while they are shown
+//   ghost  the stand-in for a blob that is not listed, heading its chunks
+//   sub    a chunk under its head or ghost; last closes the box
+//
+// A row holds the id rather than the entry, which is replaced on every update.
+function layoutRows() {
+    rows = [];
+    rowIndex.clear();
+    let top = 0;
+    const push = (id, role, h, more) => {
+        rowIndex.set(id, rows.length);
+        rows.push({ id, role, top, h, key: role, ...more });
+        top += h;
+    };
+    const nest = nestsChunks();
+    const parts = new Map(); // blob id -> its chunks
+    if (nest) {
+        for (const e of items.values()) {
+            if (e.kind !== 'chunk' || !e.parent) continue;
+            const list = parts.get(e.parent);
+            if (list) list.push(e); else parts.set(e.parent, [e]);
+        }
+        for (const list of parts.values()) {
+            list.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : a.id < b.id ? -1 : 1);
+        }
+    }
+    const box = (id, ghost) => {
+        const list = parts.get(id);
+        const open = !collapsed.has(id);
+        const h = (ghost ? SUB_H : ROW_H - ROW_GAP) + (open ? 0 : ROW_GAP);
+        push(id, ghost ? 'ghost' : 'head', h, { ghost, count: list.length, open, key: `${ghost ? 'ghost' : 'head'}:${list.length}:${open}` });
+        if (!open) return;
+        list.forEach((c, i) => {
+            const last = i === list.length - 1;
+            push(c.id, 'sub', SUB_H + (last ? ROW_GAP : 0), { last, key: last ? 'sub:last' : 'sub' });
+        });
+    };
+    const seen = new Set();
+    for (const id of order) {
+        const e = items.get(id);
+        if (nest && e.kind === 'chunk' && e.parent) {
+            // Listed under its blob; under a stand-in, placed where the first of them sorts.
+            if (items.has(e.parent) || seen.has(e.parent)) continue;
+            seen.add(e.parent);
+            box(e.parent, ghostOf(e.parent, parts.get(e.parent)[0]));
+        } else if (parts.has(id)) {
+            box(id, null);
+        } else {
+            push(id, 'solo', ROW_H);
+        }
+    }
+    for (const id of ghosts.keys()) if (!seen.has(id)) ghosts.delete(id);
+    // A blob stays folded while it or its chunks are around.
+    if (nest) for (const id of collapsed) if (!parts.has(id) && !items.has(id)) collapsed.delete(id);
 }
 
 // ---------- Formatting ----------
@@ -386,7 +480,10 @@ function makeRow() {
     const tags = el('span', 'tags');
     const grp = el('span', 'grp');
     const right = el('span', 'right');
-    top.append(ic, kind, code, retry, name, tags, grp, right);
+    const fold = el('button', 'fold');
+    fold.type = 'button';
+    fold.hidden = true;
+    top.append(ic, kind, code, retry, name, tags, grp, right, fold);
     const bottom = el('div', 'line');
     const bar = el('div', 'bar');
     const fill = el('div', 'fill');
@@ -395,13 +492,14 @@ function makeRow() {
     const meta = el('span', 'meta');
     bottom.append(bar, err, meta);
     row.append(top, bottom);
-    row._r = { use: ic.firstChild, kind, code, retry, name, tags, grp, right, bar, fill, err, meta };
+    row._r = { use: ic.firstChild, kind, code, retry, name, tags, grp, right, fold, bar, fill, err, meta };
     row._e = null;
+    row._key = '';
     els.list.appendChild(row);
     return row;
 }
 
-function fillRow(row, e) {
+function fillRow(row, e, d) {
     const r = row._r;
     const prev = row._e;
     row._e = e;
@@ -409,9 +507,24 @@ function fillRow(row, e) {
     // Rows are recycled: when this one now shows another entry, its bar jumps to the new
     // width instead of sliding from the old entry's, which made bars look swapped.
     row.classList.toggle('fresh', !prev || prev.id !== e.id);
-    if (!prev || prev.phase !== e.phase) {
+    if (row._key !== d.key) {
+        row._key = d.key;
+        // Its place in the box of a blob and its chunks.
+        const boxed = d.role === 'head' || d.role === 'ghost';
+        for (const role of ['head', 'ghost', 'sub']) row.classList.toggle(role, d.role === role);
+        row.classList.toggle('open', boxed && d.open);
+        row.classList.toggle('last', !!d.last);
+        r.fold.hidden = !boxed;
+        if (boxed) {
+            const what = `${d.count} chunk${d.count === 1 ? '' : 's'} listed`;
+            r.fold.textContent = (d.open ? '▾ ' : '▸ ') + d.count;
+            r.fold.title = d.open ? `Hide the ${what} of this blob` : `Show the ${what} of this blob`;
+            r.fold.setAttribute('aria-expanded', d.open);
+        }
+    }
+    if (!prev || prev.phase !== e.phase || prev.ghost !== e.ghost) {
         row.dataset.phase = e.phase;
-        r.use.setAttribute('href', '#icon-' + e.phase);
+        r.use.setAttribute('href', '#icon-' + (e.ghost ? 'idle' : e.phase));
     }
     if (!prev || prev.kind !== e.kind) {
         r.kind.textContent = e.kind;
@@ -430,10 +543,13 @@ function fillRow(row, e) {
         r.retry.textContent = e.retry ? '↻ ' + e.retry + (e.maxRetry ? '/' + e.maxRetry : '') : '';
         r.retry.title = e.retry ? `Retried ${e.retry} times` + (e.maxRetry ? ` of at most ${e.maxRetry}` : '') : '';
     }
-    if (!prev || prev.name !== e.name) {
-        r.name.textContent = e.name;
-        r.name.title = e.name;
+    // Under its blob a chunk is named by its part alone.
+    const label = d.role === 'sub' ? partLabel(e.name) : e.name;
+    if (r.name._v !== label) {
+        r.name._v = label;
+        r.name.textContent = label;
     }
+    if (!prev || prev.name !== e.name) r.name.title = e.name;
     const tagKey = (e.tags || []).join('\u0000');
     if (r.tags._key !== tagKey) {
         r.tags._key = tagKey;
@@ -450,7 +566,11 @@ function fillRow(row, e) {
         r.grp.dataset.group = e.group || '';
         r.grp.title = e.group ? 'Filter by group ' + e.group : '';
     }
-    r.right.textContent = sizeText(e);
+    const right = e.ghost ? 'not listed' : sizeText(e);
+    if (r.right.textContent !== right) r.right.textContent = right;
+    if (!prev || prev.ghost !== e.ghost) {
+        r.right.title = e.ghost ? 'The list holds chunks of this blob and not the blob: the filters leave it out, or it has no display name. Click to open it.' : '';
+    }
 
     const errText = (e.errors || []).join(' | ');
     const showErr = !!errText;
@@ -507,12 +627,21 @@ function measure() {
 }
 
 function renderList() {
-    const n = order.length;
-    els.list.style.height = (n * ROW_H) + 'px';
+    const n = rows.length;
+    els.list.style.height = (n ? rows[n - 1].top + rows[n - 1].h : 0) + 'px';
     els.empty.hidden = !(ready && n === 0);
     const viewTop = window.scrollY - listTop;
-    const start = Math.max(0, Math.floor(viewTop / ROW_H) - OVERSCAN);
-    const end = Math.min(n, Math.ceil((viewTop + window.innerHeight) / ROW_H) + OVERSCAN);
+    const viewBottom = viewTop + window.innerHeight;
+    // Rows differ in height: search the first one that reaches into the viewport.
+    let lo = 0, hi = n;
+    while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (rows[mid].top + rows[mid].h <= viewTop) lo = mid + 1; else hi = mid;
+    }
+    let end = lo;
+    while (end < n && rows[end].top < viewBottom) end++;
+    const start = Math.max(0, lo - OVERSCAN);
+    end = Math.min(n, end + OVERSCAN);
     const count = Math.max(0, end - start);
     while (pool.length < count) pool.push(makeRow());
     for (let i = 0; i < pool.length; i++) {
@@ -521,14 +650,14 @@ function renderList() {
             if (!row.hidden) { row.hidden = true; row._e = null; }
             continue;
         }
-        const idx = start + i;
-        const e = items.get(order[idx]);
+        const d = rows[start + i];
+        const e = d.ghost || items.get(d.id);
         row.hidden = false;
-        if (row._idx !== idx) {
-            row._idx = idx;
-            row.style.transform = `translateY(${idx * ROW_H}px)`;
+        if (row._top !== d.top) {
+            row._top = d.top;
+            row.style.transform = `translateY(${d.top}px)`;
         }
-        if (row._e !== e) fillRow(row, e);
+        if (row._e !== e || row._key !== d.key) fillRow(row, e, d);
         else row.classList.toggle('sel', e.id === selectedId);
     }
 }
@@ -1072,6 +1201,18 @@ function openDrawer(id, entry) {
     els.drawer.hidden = false;
     renderDrawer(true);
     schedule();
+    // A blob or chunk the filters left out of the list, e.g. the blob of listed chunks.
+    if (!selectedEntry && /^(blob|chunk):/.test(id)) {
+        loadingEntry = id;
+        renderDrawer(true);
+        getJSON('entry?id=' + encodeURIComponent(id))
+            .then(e => { if (selectedId === id && !items.has(id)) selectedEntry = e; })
+            .catch(err => console.error('entry', id, err))
+            .finally(() => {
+                if (loadingEntry === id) loadingEntry = null;
+                if (selectedId === id) renderDrawer(true);
+            });
+    }
 }
 
 function closeDrawer() {
@@ -1084,10 +1225,17 @@ function closeDrawer() {
 }
 
 let drawerEntry = null;
+let loadingEntry = null; // id of the entry being fetched for the drawer
 function renderDrawer(force) {
     const e = items.get(selectedId) || selectedEntry;
     if (!e) {
-        els.dTitle.textContent = selectedId + ' (no longer available)';
+        const loading = loadingEntry === selectedId;
+        els.dTitle.textContent = loading ? (ghosts.get(selectedId) || {}).name || selectedId : selectedId + ' (no longer available)';
+        if (loading) {
+            els.dIcon.firstElementChild.setAttribute('href', '#icon-idle');
+            els.dBody.replaceChildren(el('p', '', 'Loading…'));
+        }
+        drawerEntry = null;
         return;
     }
     if (!force && e === drawerEntry) return;
@@ -1104,6 +1252,16 @@ function renderDrawer(force) {
     row('ID', e.id);
     row('Kind', e.kind);
     row('Phase', e.phase);
+    if (e.parent) {
+        // The blob may not be listed under the current filters; it is fetched then.
+        const blob = items.get(e.parent);
+        const m = PART_NAME.exec(e.name);
+        const a = el('a', 'link-btn', blob ? blob.name : m ? m[2] : e.parent.replace(/^blob:/, ''));
+        a.href = '#';
+        a.title = 'Open the blob this chunk is a part of';
+        a.onclick = ev => { ev.preventDefault(); selectItem(e.parent); };
+        row('Blob', a);
+    }
     if (e.group) {
         const a = el('a', 'link-btn', e.group);
         a.href = '#';
@@ -1333,12 +1491,15 @@ function selectItem(id, fallback) {
 }
 
 function scrollToItem(id) {
+    // A chunk folded away with its blob comes back first.
+    const e = items.get(id);
+    if (e && e.parent && collapsed.delete(e.parent)) needSort = true;
     if (needSort) sortOrder();
-    const idx = order.indexOf(id);
-    if (idx < 0) return false;
-    const y = listTop + idx * ROW_H;
+    const d = rows[rowIndex.get(id)];
+    if (!d) return false;
+    const y = listTop + d.top;
     const headerH = els.filters.getBoundingClientRect().height;
-    if (y < window.scrollY + headerH || y + ROW_H > window.scrollY + window.innerHeight) {
+    if (y < window.scrollY + headerH || y + d.h > window.scrollY + window.innerHeight) {
         window.scrollTo({ top: y - headerH - 8, behavior: 'instant' });
     }
     return true;
@@ -1361,6 +1522,11 @@ function applySelection() {
             openDrawer(id, r);
             requestAnimationFrame(() => { const card = cards.get(id); if (card) card.scrollIntoView({ block: 'nearest' }); });
         }
+    } else if (/^(blob|chunk):/.test(id)) {
+        // Not listed under the current filters: the drawer fetches it. The blob of
+        // listed chunks has a row all the same.
+        scrollToItem(id);
+        openDrawer(id);
     } else if (id.startsWith('group:')) {
         openDrawer(id, null);
         getJSON('group?name=' + encodeURIComponent(id.slice(6))).then(list => {
@@ -1629,7 +1795,16 @@ els.list.addEventListener('click', ev => {
         return;
     }
     const row = ev.target.closest('.item');
-    if (row && row.dataset.id) selectItem(row.dataset.id);
+    if (!row || !row.dataset.id) return;
+    if (ev.target.closest('.fold')) {
+        // Fold the chunks of the blob away, or bring them back.
+        const id = row.dataset.id;
+        if (!collapsed.delete(id)) collapsed.add(id);
+        needSort = true;
+        schedule();
+        return;
+    }
+    selectItem(row.dataset.id);
 });
 
 els.dClose.addEventListener('click', closeDrawer);

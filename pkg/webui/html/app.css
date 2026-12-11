@@ -22,8 +22,12 @@
     --highlight: #000;
 
     --meter-track: color-mix(in srgb, var(--c-running) 16%, var(--surface));
+    /* The edge of the box of a blob and its chunks. */
+    --rail: color-mix(in srgb, var(--text-2) 55%, transparent);
 
     --row-h: 64px;
+    --sub-h: 32px;
+    --row-gap: 6px;
     --ctl-h: 32px;
     --radius: 0.4rem;
 }
@@ -706,7 +710,7 @@ main {
     left: 0;
     right: 0;
     top: 0;
-    height: calc(var(--row-h) - 6px);
+    height: calc(var(--row-h) - var(--row-gap));
     padding: 0.45rem 0.75rem;
     background: var(--surface);
     border-radius: 0.4rem;
@@ -731,6 +735,128 @@ main {
 .item.sel {
     outline: 2px solid var(--highlight);
     outline-offset: 1px;
+    /* Over the rows it touches in the box of a blob, and not cut to its part of the box. */
+    z-index: 1;
+    clip-path: none !important;
+}
+
+/* ---- A blob and its chunks: one box ----
+   The blob heads the box and its chunks follow as short rows. The rows touch, so the
+   box is their surfaces put together: each keeps the corners and the part of the
+   shadow that are on the outside of the box. */
+.item.head.open,
+.item.ghost.open {
+    border-radius: var(--radius) var(--radius) 0 0;
+    clip-path: inset(-4px -4px 0 -4px);
+}
+
+.item.sub,
+.item.ghost {
+    height: var(--sub-h);
+    flex-direction: row;
+    align-items: center;
+    justify-content: flex-start;
+    gap: 0.6rem;
+    padding: 0 0.75rem;
+    font-size: 0.93em;
+}
+
+.item.sub {
+    padding-left: 1.75rem;
+    background: var(--surface-2);
+    border-radius: 0;
+    border-top: 1px solid var(--border);
+    border-left-color: var(--rail);
+    clip-path: inset(0 -4px 0 -4px);
+}
+
+.item.head,
+.item.ghost {
+    border-left-color: var(--rail);
+}
+
+.item.sub.last {
+    border-radius: 0 0 var(--radius) var(--radius);
+    clip-path: inset(0 -4px -4px -4px);
+}
+
+.item.sub:hover,
+.item.ghost:hover {
+    background: color-mix(in srgb, var(--text) 5%, var(--surface-2));
+}
+
+/* A short row is one line: its two lines dissolve into it and their parts line up as
+   part, bar, figures and size. */
+.item.sub .line,
+.item.ghost .line {
+    display: contents;
+}
+
+.item.sub .kind,
+.item.sub .grp,
+.item.sub .tags {
+    display: none;
+}
+
+.item.sub .name {
+    flex: 0 1 auto;
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+}
+
+.item.sub .bar {
+    flex: 0 1 clamp(120px, 32%, 420px);
+    order: 1;
+}
+
+.item.sub .code,
+.item.sub .retry {
+    order: 2;
+}
+
+.item.sub .err {
+    order: 3;
+}
+
+.item.sub .meta {
+    order: 4;
+}
+
+.item.sub .right {
+    order: 5;
+}
+
+/* The stand-in for a blob the filters left out: a heading, not a result. */
+.item.ghost {
+    background: var(--surface-2);
+    color: var(--text-2);
+}
+
+.item.ghost .name {
+    color: var(--text);
+}
+
+.item.ghost .right {
+    font-style: italic;
+}
+
+/* Folds the chunks of a blob away and brings them back. */
+.fold {
+    flex: none;
+    height: 1.4rem;
+    padding: 0 0.45rem;
+    border: 1px solid var(--border);
+    border-radius: 0.25rem;
+    background: transparent;
+    color: var(--text-2);
+    font-size: 0.8em;
+    font-variant-numeric: tabular-nums;
+    cursor: pointer;
+}
+
+.fold:hover {
+    color: var(--text);
+    border-color: var(--text-2);
 }
 
 .line {
@@ -1183,6 +1309,33 @@ main {
         flex: 0 1 auto;
         min-width: 0;
         overflow: hidden;
+    }
+
+    /* A chunk under its blob keeps its part, its bar and its size. */
+    .item.sub {
+        padding-left: 1.25rem;
+        gap: 0.45rem;
+    }
+
+    .item.sub .meta {
+        display: none;
+    }
+
+    .item.sub .name {
+        flex: 0 0 auto;
+        max-width: 45%;
+    }
+
+    .item.sub .bar {
+        flex: 1 1 24px;
+        min-width: 24px;
+    }
+
+    .item.sub .right {
+        flex: 0 1 auto;
+        min-width: 3rem;
+        overflow: hidden;
+        text-overflow: ellipsis;
     }
 }
 

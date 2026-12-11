@@ -98,12 +98,14 @@ func (m *MemberStats) add(phase string, n int64) {
 // Entry is the immutable WebUI view of a Blob, a Chunk or a group aggregate.
 // An Entry is never modified after it is put into the Store; updates replace it.
 type Entry struct {
-	ID    string   `json:"id"`
-	Kind  string   `json:"kind"`
-	Name  string   `json:"name"`
-	Group string   `json:"group,omitempty"`
-	Tags  []string `json:"tags,omitempty"`
-	Phase string   `json:"phase"`
+	ID   string `json:"id"`
+	Kind string `json:"kind"`
+	Name string `json:"name"`
+	// Parent is the id of the Blob entry a Chunk is a part of.
+	Parent string   `json:"parent,omitempty"`
+	Group  string   `json:"group,omitempty"`
+	Tags   []string `json:"tags,omitempty"`
+	Phase  string   `json:"phase"`
 
 	Total           int64 `json:"total,omitempty"`
 	Progress        int64 `json:"progress,omitempty"`
@@ -149,7 +151,7 @@ func sameContent(a, b *Entry) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
-	if a.ID != b.ID || a.Kind != b.Kind || a.Name != b.Name || a.Group != b.Group || a.Phase != b.Phase ||
+	if a.ID != b.ID || a.Kind != b.Kind || a.Name != b.Name || a.Parent != b.Parent || a.Group != b.Group || a.Phase != b.Phase ||
 		a.Total != b.Total || a.Progress != b.Progress || a.ChunksNumber != b.ChunksNumber ||
 		a.PendingChunks != b.PendingChunks || a.RunningChunks != b.RunningChunks ||
 		a.SucceededChunks != b.SucceededChunks || a.FailedChunks != b.FailedChunks ||
@@ -364,6 +366,9 @@ func chunkToEntry(chunk *v1alpha1.Chunk) *Entry {
 		groupIgnoreSize: chunk.Annotations[v1alpha1.WebuiGroupIgnoreSizeAnnotation] == "true",
 	}
 	e.Part = e.groupIgnoreSize
+	if blob := chunk.Annotations[blobNameAnnotation]; blob != "" {
+		e.Parent = blobID(blob)
+	}
 	if chunk.Status.SourceResponse != nil {
 		e.StatusCode = errorStatus(chunk.Status.SourceResponse.StatusCode)
 	}
