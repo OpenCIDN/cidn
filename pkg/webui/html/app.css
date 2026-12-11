@@ -142,28 +142,38 @@ body[data-view="groups"] .no-groups {
     display: none;
 }
 
-.summary {
-    display: flex;
-    gap: 1rem;
+/* What a view holds, on its tab: entries running of all of them, or the download speed of the runners. */
+.views .live {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.15rem;
+    font-size: 0.8em;
+    color: var(--c-running);
+    font-variant-numeric: tabular-nums;
+}
+
+.views .live .ico {
+    width: 12px;
+    height: 12px;
+}
+
+.views .live::after {
+    content: '/';
+    margin-left: 0.3rem;
     color: var(--text-2);
-    margin-right: auto;
-    min-width: 0;
-    overflow: hidden;
+    opacity: 0.75;
 }
 
-.summary b {
-    color: var(--text);
-    font-weight: 600;
+.views .speed {
+    font-size: 0.8em;
+    font-weight: 400;
+    color: var(--c-speed);
+    font-variant-numeric: tabular-nums;
 }
 
-/* The runners in one glance; it opens their view. */
-.runner-sum {
-    color: inherit;
-    text-decoration: none;
-}
-
-.runner-sum:hover {
-    text-decoration: underline;
+.views .live[hidden],
+.views .speed[hidden] {
+    display: none;
 }
 
 /* What a runner is doing, as a badge in its row and in the drawer. */
@@ -417,6 +427,7 @@ body[data-view="groups"] .no-groups {
 }
 
 .conn {
+    margin-left: auto;
     font-size: 0.8rem;
     padding: 0.1rem 0.6rem;
     border-radius: 1rem;
@@ -1520,9 +1531,9 @@ body[data-list="groups"]:not([data-view="runners"]) main {
         gap: 0.6rem;
     }
 
-    /* Keep only what fits: total count and a connection dot. */
+    /* Keep only what fits: the tabs with their counts and a connection dot. */
     .wide,
-    .runner-sum .speed,
+    .views .speed,
     .item .kind,
     .ctl-label,
     .divider,
@@ -1608,15 +1619,12 @@ body[data-list="groups"]:not([data-view="runners"]) main {
 }
 
 @media (max-width: 480px) {
-    .summary {
-        display: none;
-    }
-
     .topbar {
         justify-content: space-between;
     }
 
-    .views .count {
+    .views .count,
+    .views .live {
         display: none;
     }
 }
