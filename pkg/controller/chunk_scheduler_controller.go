@@ -329,19 +329,11 @@ func NewChunkSchedulerController(
 	// Only the changes that can let a chunk be assigned start a pass. The progress
 	// every running chunk reports and the heartbeat every runner sends do not: under
 	// load they come many times a second, and would keep the scheduler passing all
-	// the time. What they tell, as a runner gone silent, the pass every
-	// schedulerResync sees.
-	c.chunkInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
-		AddFunc: func(obj interface{}) { c.enqueue() },
-		UpdateFunc: func(oldObj, newObj interface{}) {
-			oldChunk, ok1 := oldObj.(*v1alpha1.Chunk)
-			chunk, ok2 := newObj.(*v1alpha1.Chunk)
-			if !ok1 || !ok2 || chunkSchedulingChanged(oldChunk, chunk) {
-				c.enqueue()
-			}
-		},
-		DeleteFunc: func(obj interface{}) { c.enqueue() },
-	})
+	// the time. Nor do the steps every chunk takes that leave its slot taken: its
+	// assignment by this scheduler reaching the cache, and its runner starting it.
+	// A pass already counted both. What they tell, as a runner gone silent, the
+	// pass every schedulerResync sees.
+	c.chunkInformer.Informer().AddEventHandler(c.chunkEvents())
 	c.bearerInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) { c.enqueue() },
 		UpdateFunc: func(oldObj, newObj interface{}) {
@@ -367,19 +359,77 @@ func NewChunkSchedulerController(
 	return c
 }
 
+// chunkEvents asks for a pass on every chunk added or deleted, and on the updates
+// chunkSchedulingChanged lets through.
+func (c *ChunkSchedulerController) chunkEvents() cache.ResourceEventHandlerFuncs {
+	return cache.ResourceEventHandlerFuncs{
+		AddFunc: func(obj interface{}) { c.enqueue() },
+		UpdateFunc: func(oldObj, newObj interface{}) {
+			oldChunk, ok1 := oldObj.(*v1alpha1.Chunk)
+			chunk, ok2 := newObj.(*v1alpha1.Chunk)
+			if !ok1 || !ok2 || c.chunkSchedulingChanged(oldChunk, chunk) {
+				c.enqueue()
+			}
+		},
+		DeleteFunc: func(obj interface{}) { c.enqueue() },
+	}
+}
+
 // chunkSchedulingChanged reports whether a chunk update can change what the
-// scheduler assigns: whether it waits in the queue or where in it, who holds it,
-// its phase, which its successor's start depends on, and whether it takes a slot.
-// A running chunk reporting progress changes none of these, unless it finished
-// its transfer and waits for its predecessor, which frees its slot.
-func chunkSchedulingChanged(old, chunk *v1alpha1.Chunk) bool {
-	return old.Status.HandlerName != chunk.Status.HandlerName ||
-		old.Status.Phase != chunk.Status.Phase ||
-		old.Status.Retry != chunk.Status.Retry ||
-		old.Spec.Priority != chunk.Spec.Priority ||
-		old.Spec.BearerName != chunk.Spec.BearerName ||
-		old.Spec.Sha256PartialPreviousName != chunk.Spec.Sha256PartialPreviousName ||
-		schedule.HoldsSlot(old) != schedule.HoldsSlot(chunk)
+// scheduler assigns. Three kinds of update can:
+//
+//   - The chunk comes into the queue, or, waiting in it, changes what the queue
+//     orders it by or what it waits for: its priority, its retries, its bearer or
+//     its predecessor.
+//   - The chunk leaves the queue other than by an assignment of this scheduler
+//     that holds its slot, as one made by another controller manager or claimed
+//     by a runner itself. Its successors may go now, and its slot was not counted.
+//   - The chunk gives up the slot of the runner holding it: it is taken back or
+//     handed to another runner, it is done, or it finished its transfer and waits
+//     for its predecessor. A change of phase that leaves it no longer taking the
+//     runner's bandwidth does too, as when it starts with its source read
+//     already; the progress that does the same is left to the pass every
+//     schedulerResync, as before.
+//
+// The others leave what a pass found as it was. A chunk this scheduler assigned
+// counted against its runner's slot, and as started for its successors, from the
+// pass that assigned it, so its assignment reaching the cache frees and readies
+// nothing; nor does its runner starting it, as it held the slot already. A
+// running chunk reporting progress does not either.
+func (c *ChunkSchedulerController) chunkSchedulingChanged(old, chunk *v1alpha1.Chunk) bool {
+	switch {
+	case schedule.IsUnassignedPending(chunk):
+		return !schedule.IsUnassignedPending(old) ||
+			old.Status.Retry != chunk.Status.Retry ||
+			old.Spec.Priority != chunk.Spec.Priority ||
+			old.Spec.BearerName != chunk.Spec.BearerName ||
+			old.Spec.Sha256PartialPreviousName != chunk.Spec.Sha256PartialPreviousName
+	case schedule.IsUnassignedPending(old):
+		return !holdsSlotOf(chunk, chunk.Status.HandlerName) || !c.assumedTo(chunk.Name, chunk.Status.HandlerName)
+	}
+	if runner := old.Status.HandlerName; holdsSlotOf(old, runner) && !holdsSlotOf(chunk, runner) {
+		return true
+	}
+	return old.Status.Phase != chunk.Status.Phase &&
+		schedule.TakesBandwidth(old) && !schedule.TakesBandwidth(chunk)
+}
+
+// holdsSlotOf reports whether the chunk takes a slot of the named runner, as a
+// pass counts them: assigned to it, not done, and not only waiting for its
+// predecessor.
+func holdsSlotOf(chunk *v1alpha1.Chunk, runner string) bool {
+	return runner != "" && chunk.Status.HandlerName == runner && schedule.HoldsSlot(chunk)
+}
+
+// assumedTo reports whether the scheduler assigned the chunk to the runner, and
+// still counts the assignment as assumed. Its informer handlers run after the
+// cache is updated, so a pass may have dropped the assignment in forgetAssumed
+// already: that only makes the scheduler pass once more.
+func (c *ChunkSchedulerController) assumedTo(name, runner string) bool {
+	c.assumedMu.Lock()
+	defer c.assumedMu.Unlock()
+	a, ok := c.assumed[name]
+	return ok && a.runner == runner
 }
 
 // bearerSchedulingChanged reports whether a bearer update can let its chunks start.

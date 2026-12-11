@@ -28,9 +28,11 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	clienttesting "k8s.io/client-go/testing"
+	"k8s.io/client-go/tools/cache"
 )
 
 func TestChunkSchedulingChangedIgnoresProgress(t *testing.T) {
+	c, _ := newTestScheduler(t)
 	running := withHandler(newTestPendingChunk("a", 0, false), "r1", v1alpha1.ChunkPhaseRunning)
 	running.Spec.Total = 100
 	running.Spec.Sha256PartialPreviousName = "prev"
@@ -39,28 +41,225 @@ func TestChunkSchedulingChangedIgnoresProgress(t *testing.T) {
 	progressed.Status.Progress = 50
 	progressed.Status.SourceProgress = 60
 	progressed.ResourceVersion = "2"
-	if chunkSchedulingChanged(running, progressed) {
+	if c.chunkSchedulingChanged(running, progressed) {
 		t.Error("progress alone starts a pass")
 	}
 
+	// Done reading its source: progress still, though it takes no bandwidth now.
+	read := progressed.DeepCopy()
+	read.Status.SourceProgress = 100
+	if c.chunkSchedulingChanged(progressed, read) {
+		t.Error("a chunk done reading its source starts a pass")
+	}
+
 	// Done transferring, waiting for its predecessor: its slot is free.
-	waiting := progressed.DeepCopy()
+	waiting := read.DeepCopy()
 	waiting.Status.Progress = 100
-	if !chunkSchedulingChanged(progressed, waiting) {
+	if !c.chunkSchedulingChanged(read, waiting) {
 		t.Error("a chunk freeing its slot starts no pass")
 	}
+}
 
-	done := progressed.DeepCopy()
-	done.Status.Phase = v1alpha1.ChunkPhaseSucceeded
-	if !chunkSchedulingChanged(progressed, done) {
-		t.Error("a finished chunk starts no pass")
+// chunkTransition is a chunk update, and whether the scheduler had assumed the
+// chunk assigned, to which runner, when the cache showed it.
+type chunkTransition struct {
+	name    string
+	old     *v1alpha1.Chunk
+	change  func(*v1alpha1.Chunk)
+	assumed string
+	want    bool
+}
+
+func TestChunkSchedulingChangedOnlyWhenAPassCanAssignMore(t *testing.T) {
+	queued := part("a", "prev", time.Minute)
+	queued.Spec.Total = 100
+	running := withHandler(queued.DeepCopy(), "r1", v1alpha1.ChunkPhaseRunning)
+	running.Status.SourceProgress = 10
+	pending := withHandler(queued.DeepCopy(), "r1", v1alpha1.ChunkPhasePending)
+	transferred := running.DeepCopy()
+	transferred.Status.SourceProgress = 100
+	transferred.Status.Progress = 100
+	failed := withHandler(queued.DeepCopy(), "r1", v1alpha1.ChunkPhaseFailed)
+
+	assignTo := func(runner string, phase v1alpha1.ChunkPhase) func(*v1alpha1.Chunk) {
+		return func(chunk *v1alpha1.Chunk) {
+			chunk.Status.HandlerName = runner
+			chunk.Status.Phase = phase
+		}
+	}
+	for _, tc := range []chunkTransition{
+		// The queue.
+		{name: "a queued chunk's priority", old: queued, change: func(c *v1alpha1.Chunk) { c.Spec.Priority = 5 }, want: true},
+		{name: "a queued chunk's retries", old: queued, change: func(c *v1alpha1.Chunk) { c.Status.Retry = 1 }, want: true},
+		{name: "a queued chunk's bearer", old: queued, change: func(c *v1alpha1.Chunk) { c.Spec.BearerName = "b" }, want: true},
+		{name: "a queued chunk's predecessor", old: queued, change: func(c *v1alpha1.Chunk) { c.Spec.Sha256PartialPreviousName = "-" }, want: true},
+		{name: "a queued chunk's labels", old: queued, change: func(c *v1alpha1.Chunk) { c.Labels = map[string]string{"k": "v"} }, want: false},
+		{name: "a failed chunk retried", old: failed, change: func(c *v1alpha1.Chunk) {
+			assignTo("", v1alpha1.ChunkPhasePending)(c)
+			c.Status.Retry = 1
+		}, want: true},
+		// Leaving the queue.
+		{name: "our assignment reaching the cache", old: queued, change: assignTo("r1", v1alpha1.ChunkPhasePending), assumed: "r1", want: false},
+		{name: "our assignment reaching the cache started", old: queued, change: assignTo("r1", v1alpha1.ChunkPhaseRunning), assumed: "r1", want: false},
+		{name: "an assignment not assumed", old: queued, change: assignTo("r1", v1alpha1.ChunkPhasePending), want: true},
+		{name: "an assignment to another runner than assumed", old: queued, change: assignTo("r2", v1alpha1.ChunkPhasePending), assumed: "r1", want: true},
+		{name: "a chunk claimed by a runner", old: queued, change: assignTo("r1", v1alpha1.ChunkPhaseRunning), want: true},
+		{name: "our assignment reaching the cache done", old: queued, change: assignTo("r1", v1alpha1.ChunkPhaseSucceeded), assumed: "r1", want: true},
+		{name: "our assignment reaching the cache transferred", old: queued, change: func(c *v1alpha1.Chunk) {
+			assignTo("r1", v1alpha1.ChunkPhaseRunning)(c)
+			c.Status.SourceProgress = 100
+			c.Status.Progress = 100
+		}, assumed: "r1", want: true},
+		// Held by a runner.
+		{name: "a chunk started", old: pending, change: func(c *v1alpha1.Chunk) {
+			c.Status.Phase = v1alpha1.ChunkPhaseRunning
+			c.Status.SourceProgress = 10
+		}, want: false},
+		{name: "a chunk started with its source read", old: pending, change: func(c *v1alpha1.Chunk) {
+			c.Status.Phase = v1alpha1.ChunkPhaseRunning
+			c.Status.SourceProgress = 100
+		}, want: true},
+		{name: "progress", old: running, change: func(c *v1alpha1.Chunk) { c.Status.Progress = 5 }, want: false},
+		{name: "a running chunk's priority", old: running, change: func(c *v1alpha1.Chunk) { c.Spec.Priority = 5 }, want: false},
+		{name: "a chunk transferred, waiting for its predecessor", old: running, change: func(c *v1alpha1.Chunk) {
+			c.Status.SourceProgress = 100
+			c.Status.Progress = 100
+		}, want: true},
+		{name: "a chunk waiting for its predecessor done", old: transferred, change: assignTo("r1", v1alpha1.ChunkPhaseSucceeded), want: false},
+		{name: "a chunk succeeded", old: running, change: assignTo("r1", v1alpha1.ChunkPhaseSucceeded), want: true},
+		{name: "a chunk failed", old: running, change: assignTo("r1", v1alpha1.ChunkPhaseFailed), want: true},
+		{name: "a chunk gone unknown", old: running, change: assignTo("r1", v1alpha1.ChunkPhaseUnknown), want: false},
+		{name: "a chunk taken back", old: running, change: assignTo("", v1alpha1.ChunkPhasePending), want: true},
+		{name: "an assigned chunk taken back", old: pending, change: assignTo("", v1alpha1.ChunkPhasePending), want: true},
+		{name: "a chunk handed to another runner", old: pending, change: assignTo("r2", v1alpha1.ChunkPhasePending), want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := newTestScheduler(t)
+			if tc.assumed != "" {
+				c.assume(tc.old.Name, &assumedAssignment{chunk: tc.old, runner: tc.assumed, at: schedulerTestNow})
+			}
+			chunk := tc.old.DeepCopy()
+			chunk.ResourceVersion = "2"
+			tc.change(chunk)
+			if got := c.chunkSchedulingChanged(tc.old, chunk); got != tc.want {
+				t.Errorf("chunkSchedulingChanged = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// chunkEventsRecorder feeds chunk updates to the scheduler's event handlers as
+// the informer would, after putting them in the cache, and counts the passes
+// they ask for.
+type chunkEventsRecorder struct {
+	t       *testing.T
+	c       *ChunkSchedulerController
+	handler cache.ResourceEventHandlerFuncs
+	passes  int
+}
+
+func (r *chunkEventsRecorder) signalled() {
+	select {
+	case <-r.c.signal:
+		r.passes++
+	default:
+	}
+}
+
+func (r *chunkEventsRecorder) add(chunk *v1alpha1.Chunk) {
+	r.t.Helper()
+	if err := r.c.chunkInformer.Informer().GetIndexer().Add(chunk); err != nil {
+		r.t.Fatal(err)
+	}
+	r.handler.OnAdd(chunk, false)
+	r.signalled()
+}
+
+func (r *chunkEventsRecorder) update(chunk *v1alpha1.Chunk) {
+	r.t.Helper()
+	old, err := r.c.chunkInformer.Lister().Get(chunk.Name)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	if err := r.c.chunkInformer.Informer().GetIndexer().Update(chunk); err != nil {
+		r.t.Fatal(err)
+	}
+	r.handler.OnUpdate(old, chunk)
+	r.signalled()
+}
+
+// A chunk's life asks for a pass when it comes into the queue and when it gives
+// up its slot, not when the scheduler's own assignment reaches the cache or the
+// runner starts it.
+func TestChunkLifeAsksForTwoPasses(t *testing.T) {
+	c, client := newTestScheduler(t, newTestRunnerObject("r1", 1, 0, 0))
+	r := &chunkEventsRecorder{t: t, c: c, handler: c.chunkEvents()}
+	chunk := newTestPendingChunk("a", 0, false)
+	chunk.Spec.Total = 100
+	if _, err := client.TaskV1alpha1().Chunks().Create(context.Background(), chunk, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	r.add(chunk)
+
+	syncReconcile(c)
+	assigned := getChunk(t, client, "a")
+	if assigned.Status.HandlerName != "r1" {
+		t.Fatalf("handler %q, want r1", assigned.Status.HandlerName)
+	}
+	r.update(assigned)
+	if r.passes != 1 {
+		t.Errorf("%d passes once the assignment reached the cache, want 1", r.passes)
 	}
 
-	handedBack := running.DeepCopy()
-	handedBack.Status.HandlerName = ""
-	handedBack.Status.Phase = v1alpha1.ChunkPhasePending
-	if !chunkSchedulingChanged(running, handedBack) {
-		t.Error("a chunk back in the queue starts no pass")
+	// A pass in between, as one every schedulerResync, drops the assignment
+	// from the assumed ones.
+	syncReconcile(c)
+	started := assigned.DeepCopy()
+	started.Status.Phase = v1alpha1.ChunkPhaseRunning
+	r.update(started)
+	for _, progress := range []int64{30, 60, 100} {
+		started = started.DeepCopy()
+		started.Status.SourceProgress = progress
+		started.Status.Progress = progress
+		r.update(started)
+	}
+	if r.passes != 1 {
+		t.Errorf("%d passes while the chunk ran, want 1", r.passes)
+	}
+
+	done := started.DeepCopy()
+	done.Status.Phase = v1alpha1.ChunkPhaseSucceeded
+	r.update(done)
+	if r.passes != 2 {
+		t.Errorf("%d passes once the chunk was done, want 2", r.passes)
+	}
+}
+
+// An assignment of the scheduler that a pass stopped counting as assumed before
+// its event was handled asks for a pass: one too many, not one missed.
+func TestChunkAssignmentNoLongerAssumedAsksForAPass(t *testing.T) {
+	c, client := newTestScheduler(t, newTestRunnerObject("r1", 1, 0, 0))
+	r := &chunkEventsRecorder{t: t, c: c, handler: c.chunkEvents()}
+	chunk := newTestPendingChunk("a", 0, false)
+	if _, err := client.TaskV1alpha1().Chunks().Create(context.Background(), chunk, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	r.add(chunk)
+	syncReconcile(c)
+
+	assigned := getChunk(t, client, "a")
+	if err := c.chunkInformer.Informer().GetIndexer().Update(assigned); err != nil {
+		t.Fatal(err)
+	}
+	// The pass runs between the cache update and the event handler.
+	syncReconcile(c)
+	if c.assumedTo("a", "r1") {
+		t.Fatal("the pass kept the assignment the cache shows as assumed")
+	}
+	r.handler.OnUpdate(chunk, assigned)
+	r.signalled()
+	if r.passes != 2 {
+		t.Errorf("%d passes, want 2", r.passes)
 	}
 }
 
