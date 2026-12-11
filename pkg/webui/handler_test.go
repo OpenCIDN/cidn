@@ -198,7 +198,10 @@ func TestBlobNameAnnotationMatchesController(t *testing.T) {
 func TestTrimChunkKeepsRunnerFields(t *testing.T) {
 	chunk := &v1alpha1.Chunk{
 		ObjectMeta: metav1.ObjectMeta{Name: "c", Annotations: map[string]string{blobNameAnnotation: "b", "other": "x"}},
-		Spec:       v1alpha1.ChunkSpec{Source: v1alpha1.ChunkHTTP{Request: v1alpha1.ChunkHTTPRequest{URL: "https://h/p?token=1", Headers: map[string]string{"a": "b"}}}},
+		Spec: v1alpha1.ChunkSpec{
+			Source:      v1alpha1.ChunkHTTP{Request: v1alpha1.ChunkHTTPRequest{URL: "https://h/p?token=1", Headers: map[string]string{"a": "b"}}},
+			Destination: []v1alpha1.ChunkHTTP{{Request: v1alpha1.ChunkHTTPRequest{URL: "https://d/p?token=2"}}},
+		},
 		Status: v1alpha1.ChunkStatus{HandlerName: "r1", Phase: v1alpha1.ChunkPhaseRunning, Progress: 7,
 			SourceResponse: &v1alpha1.ChunkHTTPResponse{StatusCode: 503, Headers: map[string]string{"x": "y"}}, Etags: []string{"e"}},
 	}
@@ -206,11 +209,101 @@ func TestTrimChunkKeepsRunnerFields(t *testing.T) {
 	c := obj.(*v1alpha1.Chunk)
 	if c.Annotations[blobNameAnnotation] != "b" || len(c.Annotations) != 1 || c.Status.HandlerName != "r1" ||
 		c.Status.Progress != 7 || c.Status.SourceResponse.StatusCode != 503 || c.Status.SourceResponse.Headers != nil ||
-		c.Status.Etags != nil || c.Spec.Source.Request.URL != "" {
+		c.Status.Etags != nil || c.Spec.Source.Request.URL != "" ||
+		len(c.Spec.Destination) != 1 || c.Spec.Destination[0].Request.URL != "" {
 		t.Fatalf("unexpected trimmed chunk: %+v", c)
 	}
 	if st := chunkStateOf(c); st != (chunkState{handler: "r1", blob: "b", progress: 7, running: true, code: 503}) {
 		t.Fatalf("state = %+v", st)
+	}
+
+	// A chunk without a destination is light; one assigned and not started is pending.
+	chunk.Spec.Destination = nil
+	chunk.Status.Phase = v1alpha1.ChunkPhasePending
+	obj, _ = trimChunk(chunk)
+	if st := chunkStateOf(obj.(*v1alpha1.Chunk)); st != (chunkState{handler: "r1", blob: "b", progress: 7, pending: true, light: true, code: 503}) {
+		t.Fatalf("state = %+v", st)
+	}
+}
+
+func TestRunnersView(t *testing.T) {
+	runner := &v1alpha1.Runner{
+		ObjectMeta: metav1.ObjectMeta{Name: "r1"},
+		Status: v1alpha1.RunnerStatus{
+			Phase:    v1alpha1.RunnerPhaseReady,
+			Version:  "v1",
+			Capacity: map[string]int64{v1alpha1.RunnerCapacityChunks: 4},
+			Hosts:    []v1alpha1.RunnerHostStatus{{Host: "src.example", Direction: v1alpha1.RunnerHostSource, Throughput: 10}},
+		},
+	}
+	client := fake.NewSimpleClientset(testBlob("a", "image-a", "g", v1alpha1.BlobPhaseRunning), runner)
+	h := newHub(client, Options{UpdateInterval: 20 * time.Millisecond, IdleTimeout: 0})
+	srv := httptest.NewServer(h.handler())
+	defer srv.Close()
+
+	// The Runner informer is not waited for: have it synced before the snapshot.
+	run := h.acquire()
+	defer h.release()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		run.store.mu.Lock()
+		n := len(run.store.reported)
+		run.store.mu.Unlock()
+		if n == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("runner was not observed")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/api/events?view=runners", nil)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	events := make(chan sseEvent, 64)
+	go readEvents(t, bufio.NewScanner(resp.Body), events)
+
+	// No entry is streamed: the first events are the facets, the runners, then READY.
+	var f facetsEvent
+	if err := json.Unmarshal([]byte(next(t, events, "FACETS").data), &f); err != nil {
+		t.Fatal(err)
+	}
+	var global facets
+	if err := json.Unmarshal(f.Global, &global); err != nil {
+		t.Fatal(err)
+	}
+	if f.Matched != 0 || global.RunnerSummary.Total != 1 || global.Kinds[KindBlob] != 1 {
+		t.Fatalf("facets = %+v, global = %+v", f, global)
+	}
+	ev := <-events
+	var runners []RunnerFacet
+	if err := json.Unmarshal([]byte(ev.data), &runners); ev.name != "RUNNERS" || err != nil {
+		t.Fatalf("event after FACETS = %+v (%v), want RUNNERS", ev, err)
+	}
+	if len(runners) != 1 || runners[0].Name != "r1" || runners[0].Version != "v1" || runners[0].Capacity != 4 ||
+		len(runners[0].Hosts) != 1 || runners[0].Hosts[0].Host != "src.example" {
+		t.Fatalf("runners = %+v", runners)
+	}
+	if ev := <-events; ev.name != "READY" || ev.data != "0" {
+		t.Fatalf("event after RUNNERS = %+v, want READY 0", ev)
+	}
+
+	// A change of the runner is streamed.
+	runner.Spec.Unschedulable = true
+	if _, err := client.TaskV1alpha1().Runners().Update(ctx, runner, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(next(t, events, "RUNNERS").data), &runners); err != nil {
+		t.Fatal(err)
+	}
+	if len(runners) != 1 || !runners[0].Unschedulable {
+		t.Fatalf("runners = %+v", runners)
 	}
 }
 

@@ -17,6 +17,7 @@ limitations under the License.
 package webui
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/json"
 	"slices"
@@ -46,6 +47,8 @@ type batchItem struct {
 type batch struct {
 	items  []batchItem
 	facets []byte // global facets JSON; nil if unchanged
+	// runners is the JSON of every runner, for the subscribers listing them; nil if unchanged.
+	runners []byte
 }
 
 // subscriber is the Store side of a streaming client.
@@ -61,6 +64,8 @@ type subscriber struct {
 	baseline map[string]*Entry
 	// counts is the number of entries of each phase matching the filter except phase.
 	counts [len(phases)]int
+	// runners is the JSON of every runner as of the snapshot, if the filter lists them.
+	runners []byte
 }
 
 func (s *subscriber) matched() int {
@@ -100,6 +105,10 @@ type Store struct {
 	lastTick  time.Time
 	// reported holds what each Runner object reports, by name.
 	reported map[string]RunnerFacet
+	// runnersDirty is set when the runners may differ from lastRunners, the JSON
+	// last given to the subscribers listing them.
+	runnersDirty bool
+	lastRunners  []byte
 
 	subs map[*subscriber]struct{}
 	now  func() time.Time
@@ -343,8 +352,9 @@ type facets struct {
 	GroupCount int                       `json:"groupCount"`
 	Handlers   []facetValue              `json:"handlers"`
 	Sources    []facetValue              `json:"sources"`
-	Runners    []RunnerFacet             `json:"runners"`
-	Codes      []facetValue              `json:"codes"`
+	// RunnerSummary sums the runners up; view=runners streams each of them.
+	RunnerSummary RunnerSummary `json:"runnerSummary"`
+	Codes         []facetValue  `json:"codes"`
 	// TTLs counts blobs and chunks by release TTL in seconds ("0": kept until deleted).
 	TTLs []facetValue `json:"ttls"`
 }
@@ -352,18 +362,18 @@ type facets struct {
 // facetsJSON returns the global facets. s.mu must be held.
 func (s *Store) facetsJSON() []byte {
 	f := facets{
-		Total:      len(s.entries),
-		Kinds:      make(map[string]int, len(s.kindCount)),
-		Phases:     make(map[string]map[string]int, len(s.phaseCount)),
-		Tags:       s.tags.topValues(),
-		TagCount:   len(s.tags.counts),
-		Groups:     s.groupSizes.topValues(),
-		GroupCount: len(s.groups),
-		Handlers:   s.handlers.topValues(),
-		Sources:    s.sources.topValues(),
-		Runners:    s.runnerFacets(),
-		Codes:      s.codes.topValues(),
-		TTLs:       s.ttls.topValues(),
+		Total:         len(s.entries),
+		Kinds:         make(map[string]int, len(s.kindCount)),
+		Phases:        make(map[string]map[string]int, len(s.phaseCount)),
+		Tags:          s.tags.topValues(),
+		TagCount:      len(s.tags.counts),
+		Groups:        s.groupSizes.topValues(),
+		GroupCount:    len(s.groups),
+		Handlers:      s.handlers.topValues(),
+		Sources:       s.sources.topValues(),
+		RunnerSummary: s.runnerSummary(),
+		Codes:         s.codes.topValues(),
+		TTLs:          s.ttls.topValues(),
 	}
 	for k, n := range s.kindCount {
 		if n > 0 {
@@ -413,10 +423,29 @@ func (s *Store) Subscribe(f Filter) (*subscriber, []*Entry, []byte) {
 		}
 	}
 	fj := s.facetsJSON()
+	if f.Runners {
+		sub.runners, _ = json.Marshal(s.runnerFacets())
+		// With others listing the runners, lastRunners is left alone: they may
+		// not know this state yet.
+		if !s.listsRunners() {
+			s.lastRunners = sub.runners
+			s.runnersDirty = false
+		}
+	}
 	s.subs[sub] = struct{}{}
 	s.mu.Unlock()
 
 	return sub, matches, fj
+}
+
+// listsRunners reports whether a subscriber lists the runners. s.mu must be held.
+func (s *Store) listsRunners() bool {
+	for sub := range s.subs {
+		if sub.filter.Runners {
+			return true
+		}
+	}
+	return false
 }
 
 // Unsubscribe removes a subscriber.
@@ -452,6 +481,15 @@ func (s *Store) Flush() {
 	if s.facetDirty {
 		b.facets = s.facetsJSON()
 		s.facetDirty = false
+	}
+	// A heartbeat that reports what the last one did changes nothing to show.
+	if s.runnersDirty && s.listsRunners() {
+		data, _ := json.Marshal(s.runnerFacets())
+		if !bytes.Equal(data, s.lastRunners) {
+			s.lastRunners = data
+			b.runners = data
+		}
+		s.runnersDirty = false
 	}
 	subs := make([]*subscriber, 0, len(s.subs))
 	for sub := range s.subs {
