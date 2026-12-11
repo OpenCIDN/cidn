@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"maps"
 	"math/rand"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -43,8 +44,9 @@ import (
 var (
 	// schedulerResync is how often the scheduler runs without any event.
 	schedulerResync = 5 * time.Second
-	// schedulerMinInterval spaces scheduling passes when events keep coming.
-	schedulerMinInterval = 200 * time.Millisecond
+	// schedulerMinInterval is the least time between the end of a scheduling pass
+	// and the start of the next, when events keep coming.
+	schedulerMinInterval = 50 * time.Millisecond
 	// schedulerShuffleWindow is the window schedule.SortPending shuffles within.
 	schedulerShuffleWindow = 32
 	// schedulerProbeInterval is how often the scheduler asks the apiserver whether it
@@ -68,6 +70,14 @@ var (
 	runnerGCAfter = 2 * time.Hour
 	// schedulerAssignConcurrency bounds the assignments written at once.
 	schedulerAssignConcurrency = 16
+	// assignRetryDelay is how long after an assignment failed to be written the
+	// scheduler passes again. Nothing else may ask for that pass: a write that
+	// failed changed nothing, so no event follows it. Not at once, so an apiserver
+	// refusing the writes is not asked again as fast as it refuses.
+	assignRetryDelay = time.Second
+	// leftLogInterval is how often at most the scheduler says why it left chunks
+	// in the queue while slots were free.
+	leftLogInterval = 10 * time.Second
 	// starvationAge is how long a chunk may wait in the queue before it no longer
 	// waits only for the chunks of higher priority: it also competes, oldest first,
 	// for the share of the assignments starvationShare gives to the starving.
@@ -127,6 +137,10 @@ type ChunkSchedulerController struct {
 	sinceStarved int
 	// lastContact is when the apiserver last answered the scheduler's probe.
 	lastContact time.Time
+	// left is what the last pass left in the queue while slots were free, and
+	// leftLoggedAt when the scheduler last said so.
+	left         leftPending
+	leftLoggedAt time.Time
 	// done closes once the scheduler started by Start has stopped.
 	done chan struct{}
 }
@@ -465,19 +479,34 @@ func (c *ChunkSchedulerController) run(ctx context.Context) {
 		return
 	}
 	for {
+		start := time.Now()
 		c.reconcile(ctx)
+		end := time.Now()
 		select {
 		case <-c.signal:
 		case <-time.After(schedulerResync):
 		case <-ctx.Done():
 			return
 		}
-		select {
-		case <-time.After(schedulerMinInterval):
-		case <-ctx.Done():
-			return
+		if wait := passDelay(time.Since(end), end.Sub(start)); wait > 0 {
+			select {
+			case <-time.After(wait):
+			case <-ctx.Done():
+				return
+			}
 		}
 	}
+}
+
+// passDelay is how long the scheduler waits before the pass an event asked for,
+// sinceLast after the last pass ended, which took lastDuration. An event that
+// comes while the scheduler is idle starts a pass at once: a chunk that could run
+// right away would otherwise wait in the queue for nothing. Events that keep
+// coming share a pass every schedulerMinInterval, or every lastDuration if passes
+// take longer than that, as with a very long queue, so that the scheduler spends
+// at most half its time passing.
+func passDelay(sinceLast, lastDuration time.Duration) time.Duration {
+	return max(max(schedulerMinInterval, lastDuration)-sinceLast, 0)
 }
 
 // runnerSlots is the free capacity of one runner during a scheduling pass.
@@ -486,6 +515,8 @@ type runnerSlots struct {
 	runner *v1alpha1.Runner
 	heavy  int64
 	light  int64
+	// capacity is the slots for chunks with a destination it has in all, free or not.
+	capacity int64
 	// shared means chunks without a destination take the same slots as the others.
 	shared bool
 	// saturated means the runner downloads near its bandwidth capacity already.
@@ -565,10 +596,79 @@ func (c *ChunkSchedulerController) reconcile(ctx context.Context) {
 	c.forgetAssignments()
 	c.stats.expire(now)
 
-	if len(slots) == 0 {
+	var left leftPending
+	if len(slots) != 0 {
+		left = c.assign(ctx, slots, assumedNames, now)
+	}
+	c.reportLeft(left, now)
+}
+
+// leftPending is the queued chunks a pass looked at and left though a slot of
+// their kind is still free after it, by what kept them. They wait for something
+// else than a slot; a queue that is only longer than the free slots leaves none.
+type leftPending struct {
+	// bearer is the chunks whose bearer has no token to use yet.
+	bearer int
+	// predecessor is the chunks whose predecessor waits in the queue itself.
+	predecessor int
+	// throttled is the chunks whose hosts throttle every runner with a free slot,
+	// and hosts some of those hosts.
+	throttled int
+	hosts     []string
+	// limited is the runners with free slots that take no transfer, being at
+	// their bandwidth, while chunks wait.
+	limited int
+}
+
+func (l leftPending) any() bool {
+	return l.bearer != 0 || l.predecessor != 0 || l.throttled != 0 || l.limited != 0
+}
+
+func (l leftPending) String() string {
+	var parts []string
+	if l.bearer != 0 {
+		parts = append(parts, fmt.Sprintf("%d wait for a bearer token", l.bearer))
+	}
+	if l.predecessor != 0 {
+		parts = append(parts, fmt.Sprintf("%d wait for their predecessor to be assigned", l.predecessor))
+	}
+	if l.throttled != 0 {
+		parts = append(parts, fmt.Sprintf("%d have every free runner throttled by their hosts (%s)", l.throttled, strings.Join(l.hosts, ", ")))
+	}
+	if l.limited != 0 {
+		parts = append(parts, fmt.Sprintf("%d runners with free slots take no transfer, being at their bandwidth", l.limited))
+	}
+	return strings.Join(parts, "; ")
+}
+
+// leftReason is what keeps a queued chunk from a free slot.
+type leftReason int
+
+const (
+	leftBearer leftReason = iota + 1
+	leftPredecessor
+	leftThrottled
+)
+
+// leftChunk is why a pass left a chunk, and the kind of slot the chunk takes.
+type leftChunk struct {
+	reason leftReason
+	light  bool
+}
+
+// leftHostsShown bounds the throttling hosts a pass names.
+const leftHostsShown = 3
+
+// reportLeft records what the pass left in the queue while slots were free, and
+// says so every leftLogInterval at most: a chunk pending next to idle runners
+// otherwise looks like one the scheduler forgot.
+func (c *ChunkSchedulerController) reportLeft(left leftPending, now time.Time) {
+	c.left = left
+	if !left.any() || (!c.leftLoggedAt.IsZero() && now.Sub(c.leftLoggedAt) < leftLogInterval) {
 		return
 	}
-	c.assign(ctx, slots, assumedNames, now)
+	c.leftLoggedAt = now
+	klog.Infof("Chunks left pending with slots free: %s", left)
 }
 
 // runnerSlots counts the runner's free slots, and queues taking back the chunks
@@ -578,11 +678,12 @@ func (c *ChunkSchedulerController) reconcile(ctx context.Context) {
 func (c *ChunkSchedulerController) runnerSlots(runner *v1alpha1.Runner, now time.Time, assumed []*v1alpha1.Chunk) (*runnerSlots, error) {
 	chunksCap, lightCap, shared := schedule.Capacity(runner)
 	s := &runnerSlots{
-		name:   runner.Name,
-		runner: runner,
-		heavy:  chunksCap,
-		light:  lightCap,
-		shared: shared,
+		name:     runner.Name,
+		runner:   runner,
+		heavy:    chunksCap,
+		light:    lightCap,
+		capacity: chunksCap,
+		shared:   shared,
 	}
 	s.load = map[string]int{}
 	if bandwidth := schedule.Bandwidth(runner); bandwidth > 0 {
@@ -813,6 +914,17 @@ func openSlots(slots []*runnerSlots) (heavy, light bool) {
 	return heavy, light
 }
 
+// bandwidthLimited counts the runners with free slots for chunks with a
+// destination that take none, being saturated.
+func bandwidthLimited(slots []*runnerSlots) (limited int) {
+	for _, s := range slots {
+		if s.heavy > 0 && s.saturated {
+			limited++
+		}
+	}
+	return limited
+}
+
 // route is what decides which runners a chunk may go to: whether it is light, and
 // the hosts it talks to, which may throttle runners.
 type route struct {
@@ -835,22 +947,31 @@ type route struct {
 // first, and once a route found no runner, the chunks on the same route are
 // skipped without asking the runners again; within a pass slots only fill up.
 // assumed is the chunks assigned already that the cache does not show so.
-func (c *ChunkSchedulerController) assign(ctx context.Context, slots []*runnerSlots, assumed map[string]struct{}, now time.Time) {
+// It returns what it left in the queue though slots were free.
+func (c *ChunkSchedulerController) assign(ctx context.Context, slots []*runnerSlots, assumed map[string]struct{}, now time.Time) leftPending {
 	openHeavy, openLight := openSlots(slots)
+	limited := 0
 	if !openHeavy && !openLight {
-		return
+		if limited = bandwidthLimited(slots); limited == 0 {
+			return leftPending{}
+		}
 	}
 
 	// The index holds the queue, so a pass does not walk the chunks that run or are done.
 	pending, err := chunksByIndex(c.chunkInformer.Informer().GetIndexer(), chunkQueuedIndex, chunkQueuedValue)
 	if err != nil {
 		klog.Errorf("failed to list pending chunks: %v", err)
-		return
-	}
-	if len(pending) == 0 {
-		return
+		return leftPending{}
 	}
 	queued := len(pending)
+	if queued <= len(assumed) && allAssumed(pending, assumed) {
+		// Nothing waits, or only for the cache to catch up.
+		return leftPending{}
+	}
+	if !openHeavy && !openLight {
+		// The only free slots are those of runners at their bandwidth.
+		return leftPending{limited: limited}
+	}
 	var overdue []*v1alpha1.Chunk
 	for _, chunk := range pending {
 		if now.Sub(schedule.QueueTime(chunk)) > starvationAge {
@@ -876,6 +997,9 @@ func (c *ChunkSchedulerController) assign(ctx context.Context, slots []*runnerSl
 	var next []*v1alpha1.Chunk
 	blocked := map[route]struct{}{}
 	var candidates []*runnerSlots
+	// left is why each chunk the pass looked at and did not assign was left,
+	// if not for want of a slot. By name: the two lanes may hand out a chunk twice.
+	left := map[string]leftChunk{}
 	for openHeavy || openLight {
 		var chunk *v1alpha1.Chunk
 		fromStarved := false
@@ -904,6 +1028,7 @@ func (c *ChunkSchedulerController) assign(ctx context.Context, slots []*runnerSl
 			if err == nil {
 				switch schedule.CheckBearer(bearer, now) {
 				case schedule.BearerNoToken:
+					left[chunk.Name] = leftChunk{leftBearer, light}
 					continue
 				case schedule.BearerExpired:
 					if bearer.Status.Phase == v1alpha1.BearerPhaseSucceeded {
@@ -911,6 +1036,7 @@ func (c *ChunkSchedulerController) assign(ctx context.Context, slots []*runnerSl
 							c.resetBearer(ctx, bearer)
 						})
 					}
+					left[chunk.Name] = leftChunk{leftBearer, light}
 					continue
 				}
 			}
@@ -923,6 +1049,8 @@ func (c *ChunkSchedulerController) assign(ctx context.Context, slots []*runnerSl
 			_, inFlight := assumed[prev]
 			if !inPass && !inFlight {
 				successors[prev] = append(successors[prev], chunk)
+				// Unless its predecessor is assigned later in this pass.
+				left[chunk.Name] = leftChunk{leftPredecessor, light}
 				continue
 			}
 		default:
@@ -932,6 +1060,7 @@ func (c *ChunkSchedulerController) assign(ctx context.Context, slots []*runnerSl
 		hosts := schedule.Hosts(chunk)
 		r := route{light: light, hosts: strings.Join(hosts, " ")}
 		if _, ok := blocked[r]; ok {
+			left[chunk.Name] = leftChunk{leftThrottled, light}
 			continue
 		}
 		candidates = candidates[:0]
@@ -942,7 +1071,10 @@ func (c *ChunkSchedulerController) assign(ctx context.Context, slots []*runnerSl
 			candidates = append(candidates, s)
 		}
 		if len(candidates) == 0 {
+			// Its kind of slot is free on some runner, or the pass would not have
+			// come this far with the chunk: the hosts keep it from every such runner.
 			blocked[r] = struct{}{}
+			left[chunk.Name] = leftChunk{leftThrottled, light}
 			continue
 		}
 		var best *runnerSlots
@@ -955,7 +1087,7 @@ func (c *ChunkSchedulerController) assign(ctx context.Context, slots []*runnerSl
 				}
 			}
 		} else {
-			best, bestSpeed = c.pickBySpeed(candidates, schedule.SourceHost(chunk), now)
+			best, bestSpeed = c.pickBySpeed(leastLoaded(candidates), schedule.SourceHost(chunk), now)
 		}
 
 		*best.free(light) -= 1
@@ -967,6 +1099,7 @@ func (c *ChunkSchedulerController) assign(ctx context.Context, slots []*runnerSl
 		}
 		bindings = append(bindings, binding{chunk: chunk, slots: best})
 		bound[chunk.Name] = struct{}{}
+		delete(left, chunk.Name)
 		if fromStarved {
 			c.sinceStarved = 0
 		} else if c.sinceStarved < starvationShare-1 {
@@ -980,8 +1113,38 @@ func (c *ChunkSchedulerController) assign(ctx context.Context, slots []*runnerSl
 			}
 		}
 	}
+	// Only the chunks whose kind of slot is still free once the pass is done: the
+	// others would have found none by now, whatever else kept them, as their
+	// predecessor may have.
+	var summary leftPending
+	for _, l := range left {
+		if (l.light && !openLight) || (!l.light && !openHeavy) {
+			continue
+		}
+		switch l.reason {
+		case leftBearer:
+			summary.bearer++
+		case leftPredecessor:
+			summary.predecessor++
+		case leftThrottled:
+			summary.throttled++
+		}
+	}
+	if summary.throttled != 0 {
+		for r := range blocked {
+			if (r.light && openLight) || (!r.light && openHeavy) {
+				summary.hosts = append(summary.hosts, r.hosts)
+			}
+		}
+		slices.Sort(summary.hosts)
+		summary.hosts = summary.hosts[:min(len(summary.hosts), leftHostsShown)]
+	}
+	if queued > len(bindings)+len(assumed) {
+		// Chunks stay queued, and not only until the cache shows them assigned.
+		summary.limited = bandwidthLimited(slots)
+	}
 	if len(bindings) == 0 {
-		return
+		return summary
 	}
 
 	// The writes run on their own, so a slow apiserver does not hold up the next
@@ -1014,10 +1177,56 @@ func (c *ChunkSchedulerController) assign(ctx context.Context, slots []*runnerSl
 				if !apierrors.IsConflict(err) && !apierrors.IsNotFound(err) {
 					klog.Warningf("Failed to assign chunk %s to runner %s: %v", chunk.Name, b.slots.name, err)
 				}
+				// The chunk is back in the queue with its slot free, and no event
+				// need come to say so.
+				time.AfterFunc(assignRetryDelay, c.enqueue)
 			}
 		}()
 	}
 	klog.Infof("Assigning %d chunks to %d runners: pending=%d", len(bindings), len(slots), queued)
+	return summary
+}
+
+// allAssumed reports whether every queued chunk is one assigned already that the
+// cache does not show so.
+func allAssumed(pending []*v1alpha1.Chunk, assumed map[string]struct{}) bool {
+	for _, chunk := range pending {
+		if _, ok := assumed[chunk.Name]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// leastLoaded narrows the candidates, in place, to those with the least share of
+// their slots taken, so that transfers spread over the runners in proportion to
+// their capacity: one goes to an idle runner before it joins the transfers of
+// another, and to a runner a quarter full before one half full. The speed a
+// runner was measured at tells how much it was given to do as much as how fast it
+// is, so going by it first keeps giving the busiest runner more while the others
+// wait; it decides among runners as loaded as each other. A runner that is
+// faster still gets more, as its slots free sooner.
+func leastLoaded(candidates []*runnerSlots) []*runnerSlots {
+	var least *runnerSlots
+	n := 0
+	for _, s := range candidates {
+		// taken/capacity compared as cross products: every candidate has a slot
+		// free, and so a capacity above 0.
+		var cmp int64
+		if least != nil {
+			cmp = (s.capacity-s.heavy)*least.capacity - (least.capacity-least.heavy)*s.capacity
+		}
+		switch {
+		case least == nil || cmp < 0:
+			least = s
+			candidates[0] = s
+			n = 1
+		case cmp == 0:
+			candidates[n] = s
+			n++
+		}
+	}
+	return candidates[:n]
 }
 
 // pickBySpeed picks the runner a chunk downloading from host should get the most
