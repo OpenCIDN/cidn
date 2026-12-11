@@ -176,6 +176,10 @@ func TestSchedulerPrefersTheSpeedTheRunnerReports(t *testing.T) {
 		withHandler(withSource(newTestPendingChunk("downloading", 0, false), "https://hub.example/d"), "reporting", v1alpha1.ChunkPhaseRunning),
 		uploading,
 		withHandler(withSource(newTestPendingChunk("probe", 0, true), "https://hub.example/p"), "reporting", v1alpha1.ChunkPhaseRunning),
+		// The runners are as loaded as each other, so the speed decides.
+		withHandler(withSource(newTestPendingChunk("elsewhere-0", 0, false), "https://elsewhere.example/0"), "other", v1alpha1.ChunkPhaseRunning),
+		withHandler(withSource(newTestPendingChunk("elsewhere-1", 0, false), "https://elsewhere.example/1"), "other", v1alpha1.ChunkPhaseRunning),
+		withHandler(withSource(newTestPendingChunk("elsewhere-2", 0, false), "https://elsewhere.example/2"), "other", v1alpha1.ChunkPhaseRunning),
 		withSource(newTestPendingChunk("hub", 0, false), "https://hub.example/1"),
 	)
 	measure(c, "reporting", "hub.example", 10) // from an earlier heartbeat
@@ -186,23 +190,24 @@ func TestSchedulerPrefersTheSpeedTheRunnerReports(t *testing.T) {
 	}
 }
 
-func TestSchedulerSpreadsTheChunksOfAHostOverRunners(t *testing.T) {
+// Transfers spread over the runners in proportion to their capacity.
+func TestSchedulerSpreadsChunksInProportionToCapacity(t *testing.T) {
 	objects := []runtime.Object{
 		newTestRunnerObject("big", 8, 0, 0),
 		newTestRunnerObject("small", 2, 0, 0),
 	}
-	for i := 0; i < 4; i++ {
+	for i := 0; i < 5; i++ {
 		objects = append(objects, withSource(newTestPendingChunk(fmt.Sprintf("hub-%d", i), 0, false), "https://hub.example/"+strconv.Itoa(i)))
 	}
 	c, client := newTestScheduler(t, objects...)
 	syncReconcile(c)
 
 	counts := map[string]int{}
-	for i := 0; i < 4; i++ {
+	for i := 0; i < 5; i++ {
 		counts[getChunk(t, client, fmt.Sprintf("hub-%d", i)).Status.HandlerName]++
 	}
-	if counts["big"] != 2 || counts["small"] != 2 {
-		t.Errorf("assignments = %v, want the host's chunks split 2/2", counts)
+	if counts["big"] != 4 || counts["small"] != 1 {
+		t.Errorf("assignments = %v, want 4 to big and 1 to small: half of each", counts)
 	}
 }
 
@@ -242,12 +247,12 @@ func TestSchedulerStopsFillingARunnerOnceItsBandwidthIsTaken(t *testing.T) {
 	}
 }
 
-// A runner's speed per chunk already counts the chunks it is shared by: a busy
-// fast runner beats an idle slow one. A new chunk gets about 10*10/11 on fast,
-// and 2*1/2 on slow.
+// A runner's speed per chunk already counts the chunks it is shared by: of two
+// runners as loaded as each other, the fast one with many chunks beats the slow
+// one with few. A new chunk gets about 10*10/11 on fast, and 2*1/2 on slow.
 func TestSchedulerDoesNotHoldARunnersLoadAgainstItTwice(t *testing.T) {
 	objects := []runtime.Object{
-		newTestRunnerObject("fast", 12, 0, 0),
+		newTestRunnerObject("fast", 40, 0, 0),
 		newTestRunnerObject("slow", 4, 0, 0),
 		withHandler(withSource(newTestPendingChunk("slow-0", 0, false), "https://hub.example/s"), "slow", v1alpha1.ChunkPhaseRunning),
 		withSource(newTestPendingChunk("new", 0, false), "https://hub.example/new"),
@@ -286,5 +291,64 @@ func TestSchedulerSpreadsAPassOverMeasuredRunners(t *testing.T) {
 	}
 	if got["a"] != 2 || got["b"] != 2 {
 		t.Errorf("assigned %v, want 2 to each runner", got)
+	}
+}
+
+// A transfer goes to a runner with nothing to do before it joins the transfers of
+// a faster one: what a runner was measured at grows with what it was given to do,
+// and would keep every transfer on the runner that got the first ones.
+func TestSchedulerGivesTransfersToIdleRunnersFirst(t *testing.T) {
+	c, client := newTestScheduler(t,
+		newTestRunnerObject("fast", 4, 0, 0),
+		newTestRunnerObject("slow", 4, 0, 0),
+		newTestRunnerObject("new", 4, 0, 0),
+		withHandler(withSource(newTestPendingChunk("held", 0, false), "https://hub.example/held"), "fast", v1alpha1.ChunkPhaseRunning),
+		withSource(newTestPendingChunk("hub-0", 0, false), "https://hub.example/0"),
+		withSource(newTestPendingChunk("hub-1", 0, false), "https://hub.example/1"),
+	)
+	// Measured over four chunks: fast is expected to give three more as much.
+	measureOver(c, "fast", "hub.example", 1000, 4)
+	measure(c, "slow", "hub.example", 10)
+	syncReconcile(c)
+
+	got := map[string]int{}
+	for _, name := range []string{"hub-0", "hub-1"} {
+		got[getChunk(t, client, name).Status.HandlerName]++
+	}
+	if got["slow"] != 1 || got["new"] != 1 {
+		t.Errorf("assigned %v, want one to each idle runner", got)
+	}
+}
+
+// A transfer goes to the runner with the least share of its slots taken, until
+// the runners are as loaded as each other: only then does the speed decide.
+func TestSchedulerGivesTransfersToTheLeastLoadedRunner(t *testing.T) {
+	objects := []runtime.Object{
+		newTestRunnerObject("busy", 8, 0, 0),
+		newTestRunnerObject("quiet", 8, 0, 0),
+	}
+	for i := 0; i < 6; i++ {
+		objects = append(objects, withHandler(withSource(newTestPendingChunk(fmt.Sprintf("busy-%d", i), 0, false), "https://hub.example/b"), "busy", v1alpha1.ChunkPhaseRunning))
+	}
+	for i := 0; i < 2; i++ {
+		objects = append(objects, withHandler(withSource(newTestPendingChunk(fmt.Sprintf("quiet-%d", i), 0, false), "https://hub.example/q"), "quiet", v1alpha1.ChunkPhaseRunning))
+	}
+	// By priority: hub-0 first, hub-4 last.
+	for i := 0; i < 5; i++ {
+		objects = append(objects, withSource(newTestPendingChunk(fmt.Sprintf("hub-%d", i), int64(5-i), false), "https://hub.example/"+strconv.Itoa(i)))
+	}
+	c, client := newTestScheduler(t, objects...)
+	measureOver(c, "busy", "hub.example", 1000, 8)
+	measureOver(c, "quiet", "hub.example", 10, 2)
+	syncReconcile(c)
+
+	for i := 0; i < 4; i++ {
+		name := fmt.Sprintf("hub-%d", i)
+		if got := getChunk(t, client, name).Status.HandlerName; got != "quiet" {
+			t.Errorf("%s assigned to %q, want quiet: it holds less than busy", name, got)
+		}
+	}
+	if got := getChunk(t, client, "hub-4").Status.HandlerName; got != "busy" {
+		t.Errorf("hub-4 assigned to %q, want busy: both hold 6 of 8 by then, and busy is faster", got)
 	}
 }

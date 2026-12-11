@@ -274,3 +274,76 @@ func TestUploadFailingForGoodAbortsTheUploadToAHungDestination(t *testing.T) {
 		})
 	}
 }
+
+// A part done with its transfer that waits for its predecessor gives its slot up.
+// A controller counts the slot as free only once the chunk reports all of its
+// transfer done. On a runner with every slot taken that report goes out then, not
+// with the next progress update; on one with another slot free, which the
+// controller can assign to anyway, it waits for the update.
+func TestProcessReportsItsTransferDoneWhenItGivesUpTheLastSlot(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		concurrency int
+		wantReport  bool
+	}{
+		{name: "every slot taken", concurrency: 1, wantReport: true},
+		{name: "another slot free", concurrency: 2, wantReport: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			content := testContent(4096)
+			previous := newTestChunk("blob:part:previous", 0, 0)
+			chunk := newFirstPartChunk(startSource(t, testSource{content: content}), nil, startDestination(t, "etag", nil))
+			chunk.Spec.Total = int64(len(content))
+			chunk.Spec.Sha256PartialPreviousName = previous.Name
+			runner, client := newTestRunner(t, tc.concurrency, []*v1alpha1.Chunk{chunk, previous}, nil)
+			transport := &http.Transport{}
+			t.Cleanup(transport.CloseIdleConnections)
+			runner.httpClient = &http.Client{Transport: transport}
+			// No progress update comes on its own within the test.
+			runner.updateDuration = time.Hour
+			updates := trackStatusUpdates(client, "chunks", nil)
+
+			// The slot the chunk runs in, as handleAssigned takes it.
+			runner.concurrencySem <- struct{}{}
+			continues := make(chan struct{})
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				runner.process(continues, chunk.DeepCopy())
+			}()
+			select {
+			case continues <- struct{}{}:
+				close(continues)
+				<-runner.concurrencySem
+			case <-time.After(5 * time.Second):
+				t.Fatal("the chunk did not give its slot up to wait for its predecessor")
+			}
+
+			reported := func() bool {
+				got, err := client.TaskV1alpha1().Chunks().Get(context.Background(), chunk.Name, metav1.GetOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return got.Status.Phase == v1alpha1.ChunkPhaseRunning && got.Status.Progress == chunk.Spec.Total
+			}
+			if tc.wantReport {
+				waitUntil(t, 5*time.Second, "the report of the finished transfer", reported)
+			} else {
+				time.Sleep(200 * time.Millisecond)
+				if reported() || len(updates.snapshot()) != 0 {
+					t.Errorf("the chunk reported its transfer done at once, with another slot free: writes %v", updates.snapshot())
+				}
+			}
+
+			// Without its predecessor the chunk stops waiting.
+			if err := client.TaskV1alpha1().Chunks().Delete(context.Background(), previous.Name, metav1.DeleteOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-done:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the chunk did not stop waiting after its predecessor was deleted")
+			}
+		})
+	}
+}

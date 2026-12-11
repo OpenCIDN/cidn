@@ -1193,6 +1193,8 @@ func (r *ChunkRunner) startProgressUpdater(ctx context.Context, cancel func(), s
 				chunkFunc()
 				dur = r.updateDuration + time.Duration(rand.Intn(100))*time.Millisecond
 				ticker.Reset(dur)
+			case <-s.flush:
+				chunkFunc()
 			case <-stop:
 				chunkFunc()
 				return
@@ -1236,6 +1238,14 @@ func (r *ChunkRunner) handleSha256AndFinalize(continues <-chan struct{}, chunk *
 	}
 
 	stopWaiting := s.startWaiting()
+	// The slot is given up here, and a controller counts it as free only once the
+	// chunk reports all of its transfer done. With every slot taken that report
+	// goes out now, not with the next progress update, or the controller assigns
+	// the runner nothing until then. With another slot free the controller has one
+	// to assign to already, and the report can wait.
+	if sem := r.semFor(chunk); len(sem) >= cap(sem) {
+		s.requestFlush()
+	}
 	<-continues
 	r.waitForPartialChunk(s, swmr, etags)
 	stopWaiting()
@@ -1384,11 +1394,23 @@ type state struct {
 	mut       sync.Mutex
 	waiting   atomic.Int32
 	waitEnded atomic.Pointer[time.Time]
+	// flush asks the progress updater to report the chunk now.
+	flush chan struct{}
 }
 
 func newState(s *v1alpha1.Chunk) *state {
 	return &state{
-		ss: s.DeepCopy(),
+		ss:    s.DeepCopy(),
+		flush: make(chan struct{}, 1),
+	}
+}
+
+// requestFlush has the chunk's progress reported now instead of with the next
+// update. It does not wait for the report.
+func (s *state) requestFlush() {
+	select {
+	case s.flush <- struct{}{}:
+	default:
 	}
 }
 
