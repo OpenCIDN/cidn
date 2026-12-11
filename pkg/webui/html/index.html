@@ -15,7 +15,7 @@
     <link rel="stylesheet" href="app.css">
 </head>
 
-<body data-view="items">
+<body data-view="items" data-list="items">
     <svg style="display:none;" aria-hidden="true">
         <symbol id="icon-idle" viewBox="0 0 24 24">
             <circle cx="12" cy="12" r="10" stroke="var(--text-2)" stroke-width="2" fill="none" />
@@ -102,17 +102,19 @@
                 <select id="sort" class="ctl">
                     <option value="status">Status</option>
                     <option value="name">Name</option>
-                    <option value="created">Created</option>
-                    <option value="updated" class="no-runners">Updated</option>
-                    <option value="progress" class="no-runners">Progress</option>
+                    <option value="created" class="no-groups">Created</option>
+                    <option value="updated" class="only-items">Updated</option>
+                    <option value="progress" class="only-items">Progress</option>
                     <option value="size" class="no-runners">Size</option>
                     <option value="speed">Speed</option>
-                    <option value="duration" class="no-runners">Duration</option>
+                    <option value="duration" class="only-items">Duration</option>
                     <option value="load" class="only-runners">Load</option>
                     <option value="heartbeat" class="only-runners">Heartbeat</option>
                     <option value="priority" class="only-items">Priority</option>
                     <option value="retry" class="only-items">Retries</option>
                     <option value="members" class="only-groups">Members</option>
+                    <option value="remaining" class="only-groups">Remaining</option>
+                    <option value="active" class="only-groups">Last active</option>
                 </select>
                 <button type="button" id="order" class="ctl square" title="Toggle sort order">↑</button>
             </div>
@@ -145,6 +147,21 @@
         </div>
         <div class="frow active" id="active-filters"></div>
         <div class="result-info" id="result-info"></div>
+        <!-- Column headers of the groups table; a click sorts by the column -->
+        <div class="ghead" id="group-head" role="row" aria-label="Sort groups">
+            <button type="button" data-sort="status" title="Sort by status" aria-label="Status"><svg class="ico">
+                    <use href="#icon-idle"></use>
+                </svg></button>
+            <button type="button" data-sort="name" title="Sort by name">Group</button>
+            <button type="button" data-sort="members" title="Sort by number of members">Members</button>
+            <button type="button" data-sort="remaining" class="num"
+                title="Bytes the unfinished members still have to transfer; members that finished earlier do not count">Remaining</button>
+            <button type="button" data-sort="speed" class="num" title="Sort by speed">Speed</button>
+            <span class="num g-eta" title="Estimated time until the unfinished members are done">ETA</span>
+            <button type="button" data-sort="size" class="num g-size" title="Total size of the members currently stored">Size</button>
+            <button type="button" data-sort="active" class="num"
+                title="When a member last arrived or finished; a group can sit idle and get new members later">Last active</button>
+        </div>
     </section>
 
     <main>

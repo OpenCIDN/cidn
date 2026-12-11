@@ -12,11 +12,13 @@ const isDefaultPhases = set => set.size === DEFAULT_PHASES.length && DEFAULT_PHA
 // Kinds listed by the items view; groups have a view of their own.
 const KINDS = ['blob', 'chunk'];
 const VIEWS = ['items', 'groups', 'runners'];
-// Sorts each view offers besides the common ones.
-const COMMON_SORTS = ['status', 'name', 'created', 'speed'];
-const ENTRY_SORTS = ['updated', 'progress', 'size', 'duration'];
+// Sorts each view offers besides the common ones. A group outlives its members, so it
+// has no creation time, progress or duration to sort by, but work left and a last activity.
+const COMMON_SORTS = ['status', 'name', 'speed'];
 const VIEW_SORTS = {
-    items: [...ENTRY_SORTS, 'priority', 'retry'], groups: [...ENTRY_SORTS, 'members'], runners: ['load', 'heartbeat'],
+    items: ['created', 'updated', 'progress', 'size', 'duration', 'priority', 'retry'],
+    groups: ['size', 'members', 'remaining', 'active'],
+    runners: ['created', 'load', 'heartbeat'],
 };
 const sortAllowed = (sort, view) => COMMON_SORTS.includes(sort) || VIEW_SORTS[view].includes(sort);
 // What a runner is doing: its phase, Cordoned for a Ready one that is unschedulable,
@@ -27,6 +29,7 @@ const TAG_COLORS = ['#607D8B', '#795548', '#00897B', '#388E3C', '#1976D2', '#7B1
 const DEFAULT_ORDER = {
     status: 'asc', name: 'asc', created: 'desc', updated: 'desc', progress: 'desc', size: 'desc', speed: 'desc',
     duration: 'desc', priority: 'desc', retry: 'desc', members: 'desc', load: 'desc', heartbeat: 'desc',
+    remaining: 'desc', active: 'desc',
 };
 
 const $ = id => document.getElementById(id);
@@ -43,17 +46,38 @@ const els = {
     phaseTabs: $('phase-tabs'), kinds: $('kinds'), q: $('q'), tagSelect: $('tag-select'),
     handlerSelect: $('handler-select'), sourceSelect: $('source-select'), codeSelect: $('code-select'), retried: $('retried'),
     runnerStates: $('runner-states'), runnerGrid: $('runner-grid'), runnerEmpty: $('runner-empty'),
-    group: $('group'), groupList: $('group-list'), errors: $('errors'),
+    group: $('group'), groupList: $('group-list'), groupHead: $('group-head'), errors: $('errors'),
     sort: $('sort'), order: $('order'), clear: $('clear'), active: $('active-filters'),
     resultInfo: $('result-info'), filters: $('filters'),
     drawer: $('drawer'), dTitle: $('d-title'), dIcon: $('d-icon'), dBody: $('d-body'), dClose: $('d-close'),
 };
-const cssPx = (name, fallback) => parseFloat(getComputedStyle(document.documentElement).getPropertyValue(name)) || fallback;
 // Rows take a slot each: an entry of its own a tall one, a chunk listed with its blob a
 // short one. The gap after an entry, or after the last chunk of a blob, is part of the slot.
-const ROW_H = cssPx('--row-h', 64);
-const SUB_H = cssPx('--sub-h', 32);
-const ROW_GAP = cssPx('--row-gap', 6);
+// The sizes come from the stylesheet, where they depend on the view and the width.
+let rowH = 64, subH = 32, rowGap = 6;
+const cssPx = (name, fallback) => parseFloat(getComputedStyle(document.body).getPropertyValue(name)) || fallback;
+// readRowH takes the row sizes from the stylesheet again, and lays the list out anew if they changed.
+function readRowH() {
+    const h = cssPx('--row-h', 64), sub = cssPx('--sub-h', 32), gap = cssPx('--row-gap', 6);
+    if (h === rowH && sub === subH && gap === rowGap) return;
+    rowH = h; subH = sub; rowGap = gap;
+    needSort = true;
+    schedule();
+}
+
+// The rows follow listView, the view the loaded entries belong to, rather than state.view:
+// while another view loads, the entries of the previous one stay on screen.
+let listView = 'items';
+function setListView(view) {
+    if (view === listView) return;
+    listView = view;
+    document.body.dataset.list = view;
+    // Each view has rows of its own.
+    for (const row of pool) row.remove();
+    pool.length = 0;
+    readRowH();
+    measure();
+}
 
 // ---------- Filter state (mirrored in the URL) ----------
 const state = {
@@ -182,8 +206,10 @@ function trackSpeed(e) {
     let speed = dp / dt;
     speed = prev.speed ? speed * 0.7 + prev.speed * 0.3 : speed;
     let eta = 0;
-    if (e.total > 0 && speed > 0) {
-        eta = (e.total - progress) / speed;
+    // A group is done when its unfinished members are: what failed members lack does not count.
+    const left = e.kind === 'group' ? e.remaining || 0 : e.total > 0 ? e.total - progress : 0;
+    if (left > 0 && speed > 0) {
+        eta = left / speed;
         if (prev.eta) eta = eta * 0.7 + prev.eta * 0.3;
     }
     speeds.set(e.id, { p: progress, t: now, speed, eta: Math.round(eta) });
@@ -192,7 +218,7 @@ function trackSpeed(e) {
 // sortKey returns what the active sort compares, to skip re-sorting when it did not change.
 function sortKey(e) {
     switch (state.sort) {
-        case 'status': return e.phase;
+        case 'status': return e.active ? e.phase + e.active : e.phase;
         case 'progress': return pct(e);
         case 'speed': return e.progress; // speed follows progress
         case 'updated': return e.updated;
@@ -200,6 +226,8 @@ function sortKey(e) {
         case 'duration': return duration(e);
         case 'retry': return e.retry;
         case 'members': return e.members ? e.members.total : 0;
+        case 'remaining': return e.remaining;
+        case 'active': return lastActive(e);
         default: return 0; // name, created and priority do not change
     }
 }
@@ -224,6 +252,9 @@ function remove(ids) {
 }
 
 const pct = e => e.total > 0 ? (e.progress || 0) / e.total : (e.phase === 'Succeeded' ? 1 : 0);
+// lastActive is when a group last saw a member arrive or finish, in unix seconds;
+// a running group is active now.
+const lastActive = e => e.phase === 'Running' ? Infinity : e.active || 0;
 // duration is the time from creation to completion, in seconds; 0 if unknown.
 const duration = e => e.completed && e.created ? Math.max(0, e.completed - e.created) : 0;
 const avgSpeed = e => {
@@ -233,7 +264,8 @@ const avgSpeed = e => {
 // sortKeys map an entry to the value the list is sorted by (ascending). Keys are computed once
 // per entry before sorting rather than in every comparison.
 const sortKeys = {
-    status: e => PHASE_RANK[e.phase] * 1e11 - (e.created || 0), // phase, then newest first
+    // Phase, then newest first; groups, which have no age, most recently active first.
+    status: e => PHASE_RANK[e.phase] * 1e11 - (e.active || e.created || 0),
     name: e => e.name,
     created: e => e.created || 0,
     updated: e => e.updated,
@@ -244,6 +276,8 @@ const sortKeys = {
     priority: e => e.priority || 0,
     retry: e => e.retry || 0,
     members: e => (e.members && e.members.total) || 0,
+    remaining: e => e.remaining || 0,
+    active: e => lastActive(e),
 };
 
 function sortOrder() {
@@ -315,12 +349,12 @@ function layoutRows() {
     const box = (id, ghost) => {
         const list = parts.get(id);
         const open = !collapsed.has(id);
-        const h = (ghost ? SUB_H : ROW_H - ROW_GAP) + (open ? 0 : ROW_GAP);
+        const h = (ghost ? subH : rowH - rowGap) + (open ? 0 : rowGap);
         push(id, ghost ? 'ghost' : 'head', h, { ghost, count: list.length, open, key: `${ghost ? 'ghost' : 'head'}:${list.length}:${open}` });
         if (!open) return;
         list.forEach((c, i) => {
             const last = i === list.length - 1;
-            push(c.id, 'sub', SUB_H + (last ? ROW_GAP : 0), { last, key: last ? 'sub:last' : 'sub' });
+            push(c.id, 'sub', subH + (last ? rowGap : 0), { last, key: last ? 'sub:last' : 'sub' });
         });
     };
     const seen = new Set();
@@ -334,7 +368,7 @@ function layoutRows() {
         } else if (parts.has(id)) {
             box(id, null);
         } else {
-            push(id, 'solo', ROW_H);
+            push(id, 'solo', rowH);
         }
     }
     for (const id of ghosts.keys()) if (!seen.has(id)) ghosts.delete(id);
@@ -469,6 +503,112 @@ function sizeText(e) {
 const pool = [];
 
 function makeRow() {
+    const row = listView === 'groups' ? makeGroupRow() : makeItemRow();
+    row._e = null;
+    row._key = '';
+    els.list.appendChild(row);
+    return row;
+}
+
+const fillRow = (row, e, d) => (listView === 'groups' ? fillGroupRow : fillItemRow)(row, e, d);
+
+// setText changes the text of a node only when it differs from what was set last.
+function setText(node, text) {
+    if (node._t === text) return false;
+    node._t = text;
+    node.textContent = text;
+    return true;
+}
+function setTitle(node, title) {
+    if (node._tip === title) return;
+    node._tip = title;
+    node.title = title;
+}
+
+// A group is one line of the groups table; the cells match the column headers.
+function makeGroupRow() {
+    const row = el('div', 'item grow');
+    row.setAttribute('role', 'listitem');
+    const ic = icon('Pending');
+    const name = el('span', 'name');
+    const members = el('span', 'g-members');
+    const bar = el('span', 'bar');
+    const count = el('span', 'g-count');
+    const failed = el('span', 'c-fail');
+    members.append(bar, count, failed);
+    const left = el('span', 'num g-left');
+    const speed = el('span', 'num g-speed speed');
+    const eta = el('span', 'num g-eta eta');
+    const size = el('span', 'num g-size');
+    const active = el('span', 'num g-active');
+    row.append(ic, name, members, left, speed, eta, size, active);
+    row._r = { use: ic.firstChild, name, members, bar, count, failed, left, speed, eta, size, active };
+    return row;
+}
+
+// remainingText is what the unfinished members of a group still have to transfer;
+// a + stands for members whose size is not known yet.
+function remainingText(e) {
+    if (e.remaining) return fmtBytes(e.remaining) + (e.unsized ? '+' : '');
+    return e.unsized ? 'unknown' : '';
+}
+function remainingTitle(e) {
+    const m = e.members || {};
+    const n = (m.running || 0) + (m.pending || 0);
+    if (!n) return '';
+    const members = `${n} unfinished member${n === 1 ? '' : 's'}`;
+    if (!e.remaining && e.unsized) return `${members}, size not known yet`;
+    let t = `${fmtBytes(e.remaining || 0)} left to transfer by ${members}`;
+    if (e.unsized) t += `, not counting ${e.unsized} whose size is not known yet`;
+    return t;
+}
+// activeText is how long ago a group last saw a member arrive or finish. Rows refresh
+// twice a minute, so it does not count seconds.
+function activeText(e) {
+    if (e.phase === 'Running') return 'now';
+    if (!e.active) return '';
+    const s = Date.now() / 1000 - e.active;
+    return s < 60 ? 'just now' : fmtSpan(s - s % 60) + ' ago';
+}
+
+function fillGroupRow(row, e, d) {
+    const r = row._r;
+    const prev = row._e;
+    row._e = e;
+    row._key = d.key; // every group is a row of its own
+    row.dataset.id = e.id;
+    if (!prev || prev.phase !== e.phase) {
+        row.dataset.phase = e.phase;
+        r.use.setAttribute('href', '#icon-' + e.phase);
+    }
+    setText(r.name, e.name);
+    setTitle(r.name, e.name);
+
+    const m = e.members || { total: 0 };
+    const bg = memberBar(m);
+    if (r.bar._bg !== bg) {
+        r.bar._bg = bg;
+        r.bar.style.background = bg;
+    }
+    setText(r.count, `${m.succeeded || 0}/${m.total}`);
+    setText(r.failed, m.failed ? m.failed + ' failed' : '');
+    setTitle(r.members, breakdown(e).map(p => p[1]).join(', '));
+
+    // Cells without a value are left empty; the stylesheet shows a dash there.
+    setText(r.left, remainingText(e));
+    setTitle(r.left, remainingTitle(e));
+    r.left.classList.toggle('unknown', !e.remaining && !!e.unsized);
+    const sp = e.phase === 'Running' ? speeds.get(e.id) : null;
+    setText(r.speed, sp && sp.speed > 0 ? '↓ ' + fmtBytes(sp.speed) + '/s' : '');
+    setText(r.eta, sp && sp.speed > 0 && sp.eta ? '⏱ ' + fmtDuration(sp.eta) : '');
+    setText(r.size, e.total ? fmtBytes(e.total) : '');
+    setText(r.active, activeText(e));
+    setTitle(r.active, e.phase === 'Running' ? 'Members are running'
+        : e.active ? 'A member last arrived or finished ' + fmtTime(e.active) : '');
+    row.classList.toggle('sel', e.id === selectedId);
+}
+
+function makeItemRow() {
     const row = el('div', 'item');
     row.setAttribute('role', 'listitem');
     const top = el('div', 'line');
@@ -493,13 +633,10 @@ function makeRow() {
     bottom.append(bar, err, meta);
     row.append(top, bottom);
     row._r = { use: ic.firstChild, kind, code, retry, name, tags, grp, right, fold, bar, fill, err, meta };
-    row._e = null;
-    row._key = '';
-    els.list.appendChild(row);
     return row;
 }
 
-function fillRow(row, e, d) {
+function fillItemRow(row, e, d) {
     const r = row._r;
     const prev = row._e;
     row._e = e;
@@ -1049,7 +1186,7 @@ function renderResultInfo() {
     }
     const shown = items.size;
     let text = `${shown.toLocaleString()} matching ${groupsView() ? 'groups' : 'items'}, as currently stored in the cluster`;
-    if (oldestCreated) text += ` (oldest created ${fmtSpan(Date.now() / 1000 - oldestCreated)} ago)`;
+    if (oldestCreated && !groupsView()) text += ` (oldest created ${fmtSpan(Date.now() / 1000 - oldestCreated)} ago)`;
     let title = 'The list only holds Blobs and Chunks that still exist; removed ones are gone from it.';
     if (facets) {
         const r = retentionText();
@@ -1094,6 +1231,12 @@ function renderFilterBar() {
     els.retried.setAttribute('aria-pressed', state.retried);
     els.sort.value = state.sort;
     els.order.textContent = state.order === 'asc' ? '↑' : '↓';
+    for (const b of els.groupHead.querySelectorAll('button')) {
+        const on = b.dataset.sort === state.sort;
+        b.classList.toggle('on', on);
+        b.setAttribute('aria-pressed', on);
+        if (on) b.dataset.order = state.order; else delete b.dataset.order;
+    }
 
     const pill = (text, color, onRemove) => {
         const p = el('span', 'pill', text);
@@ -1157,6 +1300,7 @@ function flushRender() {
 }
 window.addEventListener('scroll', schedule, { passive: true });
 narrow.addEventListener('change', () => {
+    readRowH();
     for (const row of pool) row._e = null;
     schedule();
 });
@@ -1173,7 +1317,7 @@ setInterval(() => {
     drawerEntry = null;
     schedule();
 }, 5000);
-window.addEventListener('resize', () => { measure(); schedule(); });
+window.addEventListener('resize', () => { readRowH(); measure(); schedule(); });
 new ResizeObserver(() => { measure(); schedule(); updateFades(); }).observe(els.filters);
 
 // Rows of controls scroll sideways when they do not fit; mark the sides that hide controls.
@@ -1189,10 +1333,15 @@ for (const row of els.filters.querySelectorAll('.frow')) {
 }
 
 // ---------- Drawer ----------
+const MEMBERS_REFRESH = 2000; // least time, in ms, between two loads of a group's members
 let membersFor = null;
-let membersCache = null; // members of membersFor; null while loading
+let membersCache = null; // members of membersFor; null until they loaded once
 let membersError = null; // why loading them failed
 let membersBox = null;   // the element showing them; replaced on every drawer render
+let membersSeq = 0;      // changes with membersFor, to drop answers for another group
+let membersLoading = false;
+let membersNext = 0;     // earliest time of the next load
+let membersTimer = 0;
 
 function openDrawer(id, entry) {
     selectedId = id;
@@ -1277,7 +1426,11 @@ function renderDrawer(force) {
     }
     if (e.tags && e.tags.length) row('Tags', e.tags.join(', '));
     if (e.total) row('Size', fmtBytes(e.total));
-    if (e.progress || e.total) row('Progress', `${fmtBytes(e.progress)}${e.total ? ` (${(pct(e) * 100).toFixed(1)}%)` : ''}`);
+    const isGroup = e.kind === 'group';
+    // A group mixes in members that finished long ago: it shows the work left, not a progress.
+    if (isGroup) {
+        if (remainingTitle(e)) row('Remaining', remainingTitle(e));
+    } else if (e.progress || e.total) row('Progress', `${fmtBytes(e.progress)}${e.total ? ` (${(pct(e) * 100).toFixed(1)}%)` : ''}`);
     const sp = speeds.get(e.id);
     if (sp && sp.speed) row('Speed', `${fmtBytes(sp.speed)}/s${sp.eta ? ', ETA ' + fmtDuration(sp.eta) : ''}`);
     if (e.sources && e.sources.length) row('Source', e.sources.join(', '));
@@ -1296,10 +1449,16 @@ function renderDrawer(force) {
     if (e.retry || e.maxRetry) row('Retries', `${e.retry || 0}${e.maxRetry ? ' of ' + e.maxRetry : ''}`);
     if (e.chunksNumber) row('Chunks', `${e.succeededChunks || 0} succeeded, ${e.runningChunks || 0} running, ${e.pendingChunks || 0} pending, ${e.failedChunks || 0} failed of ${e.chunksNumber}`);
     if (e.members) row('Members', breakdown(e).map(p => p[1]).join(', '));
-    row('Created', fmtTime(e.created));
-    if (e.completed) row('Completed', fmtTime(e.completed));
-    if (duration(e)) row('Duration', fmtDuration(duration(e)) + (avgSpeed(e) ? `, avg ${fmtBytes(avgSpeed(e))}/s` : ''));
-    row('Updated', new Date(e.updated).toLocaleString());
+    if (isGroup) {
+        // Members come and go: a group has a last activity rather than a creation time.
+        if (e.phase === 'Running') row('Last active', 'now, members are running');
+        else if (e.active) row('Last active', `${fmtTime(e.active)} (${activeText(e)}), when a member last arrived or finished`);
+    } else {
+        row('Created', fmtTime(e.created));
+        if (e.completed) row('Completed', fmtTime(e.completed));
+        if (duration(e)) row('Duration', fmtDuration(duration(e)) + (avgSpeed(e) ? `, avg ${fmtBytes(avgSpeed(e))}/s` : ''));
+        row('Updated', new Date(e.updated).toLocaleString());
+    }
     row('Retention', retentionOf(e));
 
     const nodes = [dl];
@@ -1393,49 +1552,83 @@ function renderRunnerDrawer(r) {
 }
 
 // renderMembers lists a group's members by phase, failed first, with the failure of each.
+// It is called whenever the group changed, and loads the members again each time.
 function renderMembers(box, name) {
     membersBox = box;
-    const fill = () => {
-        const box = membersBox;
-        // A re-render while loading or after a failure keeps showing that state.
-        if (membersError) { box.replaceChildren(el('p', 'err', String(membersError))); return; }
-        if (!membersCache) { box.replaceChildren(el('p', '', 'Loading…')); return; }
-        const byPhase = { Failed: [], Running: [], Pending: [], Succeeded: [] };
-        // Parts of another member (chunks of a blob) are not listed, unless there is nothing else.
-        const primary = membersCache.filter(m => !m.part);
-        const list = primary.length ? primary : membersCache;
-        for (const m of list) (byPhase[m.phase] || byPhase.Pending).push(m);
-        const sections = [];
-        for (const [phase, list] of Object.entries(byPhase)) {
-            if (!list.length) continue;
-            const ul = el('ul');
-            ul.append(...list.map(m => {
-                const li = el('li');
-                const main = el('div', 'line');
-                main.append(icon(m.phase), el('span', 'name', m.name));
-                if (m.statusCode) main.append(el('span', 'code', 'HTTP ' + m.statusCode));
-                main.append(el('span', 'right', sizeText(m)));
-                li.append(main);
-                if (m.errors && m.errors.length) {
-                    const err = el('div', 'err', m.errors.join(' | '));
-                    err.title = m.errors.join('\n');
-                    li.append(err);
-                }
-                li.onclick = () => selectItem(m.id, m);
-                return li;
-            }));
-            sections.push(el('h4', 'c-' + { Failed: 'fail', Running: 'run', Pending: 'pen', Succeeded: 'ok' }[phase], `${phase} · ${list.length}`), ul);
-        }
-        box.replaceChildren(...sections);
-    };
-    if (membersFor === name) { fill(); return; }
-    membersFor = name;
-    membersCache = null;
-    membersError = null;
-    fill();
-    getJSON('group?name=' + encodeURIComponent(name))
-        .then(list => { if (membersFor === name) { membersCache = list; fill(); } })
-        .catch(err => { if (membersFor === name) { membersError = err; fill(); } });
+    if (membersFor !== name) {
+        membersFor = name;
+        membersCache = null;
+        membersError = null;
+        membersSeq++;
+        membersLoading = false;
+        membersNext = 0;
+        clearTimeout(membersTimer);
+        membersTimer = 0;
+    }
+    fillMembers();
+    loadMembers();
+}
+
+function fillMembers() {
+    const box = membersBox;
+    // A re-render while loading or after a failure keeps showing that state.
+    if (membersError) { box.replaceChildren(el('p', 'err', String(membersError))); return; }
+    if (!membersCache) { box.replaceChildren(el('p', '', 'Loading…')); return; }
+    const byPhase = { Failed: [], Running: [], Pending: [], Succeeded: [] };
+    // Parts of another member (chunks of a blob) are not listed, unless there is nothing else.
+    const primary = membersCache.filter(m => !m.part);
+    const list = primary.length ? primary : membersCache;
+    for (const m of list) (byPhase[m.phase] || byPhase.Pending).push(m);
+    const sections = [];
+    for (const [phase, list] of Object.entries(byPhase)) {
+        if (!list.length) continue;
+        const ul = el('ul');
+        ul.append(...list.map(m => {
+            const li = el('li');
+            const main = el('div', 'line');
+            main.append(icon(m.phase), el('span', 'name', m.name));
+            if (m.statusCode) main.append(el('span', 'code', 'HTTP ' + m.statusCode));
+            main.append(el('span', 'right', sizeText(m)));
+            li.append(main);
+            if (m.errors && m.errors.length) {
+                const err = el('div', 'err', m.errors.join(' | '));
+                err.title = m.errors.join('\n');
+                li.append(err);
+            }
+            li.onclick = () => selectItem(m.id, m);
+            return li;
+        }));
+        sections.push(el('h4', 'c-' + { Failed: 'fail', Running: 'run', Pending: 'pen', Succeeded: 'ok' }[phase], `${phase} · ${list.length}`), ul);
+    }
+    box.replaceChildren(...sections);
+}
+
+// loadMembers fetches the members of the group in the drawer. Requests do not overlap and
+// are spaced by MEMBERS_REFRESH, or longer for a group whose members take long to load.
+function loadMembers() {
+    if (membersLoading || membersTimer || !membersFor || els.drawer.hidden) return;
+    const wait = membersNext - performance.now();
+    if (wait > 0) {
+        membersTimer = setTimeout(() => { membersTimer = 0; loadMembers(); }, wait);
+        return;
+    }
+    const seq = membersSeq;
+    const started = performance.now();
+    membersLoading = true;
+    getJSON('group?name=' + encodeURIComponent(membersFor)).then(list => {
+        if (seq !== membersSeq) return;
+        membersCache = list;
+        membersError = null;
+    }, err => {
+        // A list that loaded before stays; the next change of the group tries again.
+        if (seq === membersSeq && !membersCache) membersError = err;
+    }).then(() => {
+        if (seq !== membersSeq) return;
+        membersLoading = false;
+        const now = performance.now();
+        membersNext = now + Math.max(MEMBERS_REFRESH, (now - started) * 10);
+        fillMembers();
+    });
 }
 
 // showGroup lists the members of a group in the given phases, in the items view.
@@ -1573,6 +1766,7 @@ function setConn(s, text) {
 let staging = null;
 let stagingFacets = null;
 let stagingRunners = null;
+let stagingView = 'items'; // view of the entries being staged
 let dimTimer = 0;
 
 function beginLoad() {
@@ -1584,6 +1778,7 @@ function beginLoad() {
 }
 
 function finishLoad() {
+    setListView(stagingView);
     items.clear();
     for (const [id, e] of staging) {
         items.set(id, e);
@@ -1614,6 +1809,7 @@ let connectedQuery = null; // the server query of the current stream
 function connect() {
     clearTimeout(retryTimer);
     if (es) es.close();
+    stagingView = state.view;
     beginLoad();
     setConn('connecting', 'loading');
     connectedQuery = serverQuery().toString();
@@ -1751,16 +1947,22 @@ for (const [select, key] of [[els.tagSelect, 'tags'], [els.handlerSelect, 'handl
 }
 els.retried.addEventListener('click', () => { state.retried = !state.retried; filtersChanged(); });
 els.errors.addEventListener('click', () => { state.errors = !state.errors; filtersChanged(); });
-els.sort.addEventListener('change', () => {
-    state.sort = els.sort.value;
-    state.order = DEFAULT_ORDER[state.sort];
+// setSort orders the list by a key, in its default direction unless one is given.
+function setSort(sort, order) {
+    state.sort = sort;
+    state.order = order || DEFAULT_ORDER[sort];
     writeURL(); renderFilterBar();
     needSort = true; schedule();
-});
-els.order.addEventListener('click', () => {
-    state.order = state.order === 'asc' ? 'desc' : 'asc';
-    writeURL(); renderFilterBar();
-    needSort = true; schedule();
+}
+const flipOrder = () => state.order === 'asc' ? 'desc' : 'asc';
+els.sort.addEventListener('change', () => setSort(els.sort.value));
+els.order.addEventListener('click', () => setSort(state.sort, flipOrder()));
+// A column header sorts by its column; the header of the active column flips the direction.
+els.groupHead.addEventListener('click', ev => {
+    const b = ev.target.closest('button');
+    if (!b) return;
+    const sort = b.dataset.sort;
+    setSort(sort, sort === state.sort ? flipOrder() : undefined);
 });
 els.clear.addEventListener('click', () => {
     if (runnersView()) {
@@ -1820,5 +2022,7 @@ document.addEventListener('keydown', ev => {
 readURL();
 writeURL();
 renderFilterBar();
+setListView(state.view); // nothing is listed yet
+readRowH();
 measure();
 connect();
