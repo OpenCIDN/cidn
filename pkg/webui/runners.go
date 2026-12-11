@@ -191,8 +191,9 @@ func (s *Store) ObserveRunner(name string, runner *v1alpha1.Runner) {
 }
 
 // touchRunners marks what clients are told of the runners as changed. s.mu must be held.
+// Of the facets only the summary follows the runners, so the others are not sent again.
 func (s *Store) touchRunners() {
-	s.facetDirty = true
+	s.summaryDirty = true
 	s.runnersDirty = true
 }
 

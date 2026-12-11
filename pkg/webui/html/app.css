@@ -1493,6 +1493,13 @@ body[data-list="groups"]:not([data-view="runners"]) main {
     background: var(--surface-2);
 }
 
+/* Stands for the members of a phase the server did not list. */
+.members li.more {
+    color: var(--accent);
+    font-size: 0.85rem;
+    padding-left: 1.7rem;
+}
+
 .members .name {
     font-weight: 400;
 }

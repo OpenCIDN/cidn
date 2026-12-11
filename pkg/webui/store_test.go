@@ -480,10 +480,12 @@ func TestRunnersStreamedToRunnersView(t *testing.T) {
 	if items.runners != nil {
 		t.Fatalf("items view got runners %s", items.runners)
 	}
-	// Nobody lists the runners: they are not serialized.
+	// Nobody lists the runners: they are not serialized, and the snapshot told the rest.
 	s.Flush()
-	if b := <-items.ch; b.runners != nil || b.facets == nil {
-		t.Fatalf("batch = %+v, want facets only", b)
+	select {
+	case b := <-items.ch:
+		t.Fatalf("batch = %+v, want none", b)
+	default:
 	}
 
 	sub, entries, _ := s.Subscribe(ParseFilter(url.Values{"view": {"runners"}}))
@@ -503,8 +505,10 @@ func TestRunnersStreamedToRunnersView(t *testing.T) {
 	}
 	s.ObserveRunner("r1", runner)
 	s.Flush()
-	if b := <-sub.ch; b.runners != nil {
-		t.Fatalf("unchanged runners sent again: %s", b.runners)
+	select {
+	case b := <-sub.ch:
+		t.Fatalf("a heartbeat that changes nothing sent %+v", b)
+	default:
 	}
 
 	// A second subscriber does not make the first miss a change in between.
@@ -515,5 +519,87 @@ func TestRunnersStreamedToRunnersView(t *testing.T) {
 	s.Flush()
 	if b := <-sub.ch; !strings.Contains(string(b.runners), `"version":"v2"`) {
 		t.Fatalf("runners = %s, want version v2", b.runners)
+	}
+}
+
+// The runner summary changes with every tick of a busy runner. It is sent on its own,
+// and the facets, which are much larger, only when what they count changed.
+func TestSummarySentWithoutFacets(t *testing.T) {
+	s := NewStore()
+	now := time.Unix(1000, 0)
+	s.now = func() time.Time { return now }
+	s.lastTick = now
+	tick := func() {
+		now = now.Add(time.Second)
+		s.Flush()
+	}
+	recv := func(sub *subscriber) *batch {
+		t.Helper()
+		select {
+		case b := <-sub.ch:
+			return b
+		default:
+			t.Fatal("no batch")
+			return nil
+		}
+	}
+
+	s.Upsert(&Entry{ID: "blob:a", Kind: KindBlob, Name: "a", Phase: PhaseRunning, Total: 1000})
+	s.ObserveChunk("c", &chunkState{handler: "r1", running: true})
+	sub, _, _ := s.Subscribe(Filter{AnyPhase: true})
+	defer s.Unsubscribe(sub)
+	// The snapshot holds the facets as they are: nothing is sent until they change.
+	tick()
+	select {
+	case b := <-sub.ch:
+		t.Fatalf("batch = %+v, want none", b)
+	default:
+	}
+
+	// The runner transfers: its speed changes, the facets do not.
+	s.ObserveChunk("c", &chunkState{handler: "r1", running: true, progress: 4096})
+	tick()
+	b := recv(sub)
+	var sum RunnerSummary
+	if err := json.Unmarshal(b.summary, &sum); err != nil || b.facets != nil || sum.Total != 1 || sum.Running != 1 || sum.Speed <= 0 {
+		t.Fatalf("batch = %+v, summary = %s (%v), want a summary with a speed and no facets", b, b.summary, err)
+	}
+
+	// An entry that makes progress changes neither.
+	s.ObserveRunner("r1", &v1alpha1.Runner{ObjectMeta: metav1.ObjectMeta{Name: "r1"}, Status: v1alpha1.RunnerStatus{
+		Phase: v1alpha1.RunnerPhaseReady, Throughput: v1alpha1.RunnerThroughput{Ingress: 100},
+	}})
+	tick()
+	recv(sub)
+	s.Upsert(&Entry{ID: "blob:a", Kind: KindBlob, Name: "a", Phase: PhaseRunning, Total: 1000, Progress: 10})
+	tick()
+	if b := recv(sub); len(b.items) != 1 || b.facets != nil || b.summary != nil {
+		t.Fatalf("batch = %+v, want the entry alone", b)
+	}
+
+	// A phase change is counted by the facets.
+	s.Upsert(&Entry{ID: "blob:a", Kind: KindBlob, Name: "a", Phase: PhaseSucceeded, Total: 1000, Progress: 1000})
+	tick()
+	if b := recv(sub); b.facets == nil || b.summary != nil {
+		t.Fatalf("batch = %+v, want the facets", b)
+	}
+}
+
+// Parts of another member, the chunks of a blob, are not listed as members of a
+// group, unless the group holds nothing else.
+func TestGroupMembersLeaveOutParts(t *testing.T) {
+	s := NewStore()
+	s.Upsert(&Entry{ID: "blob:a", Kind: KindBlob, Name: "a", Group: "g", Phase: PhaseRunning})
+	s.Upsert(&Entry{ID: "chunk:a-1", Kind: KindChunk, Name: "Part 1 of a", Group: "g", Phase: PhaseRunning, groupIgnoreSize: true})
+	s.Upsert(&Entry{ID: "chunk:a-2", Kind: KindChunk, Name: "Part 2 of a", Group: "g", Phase: PhaseFailed, groupIgnoreSize: true})
+	s.Upsert(&Entry{ID: "chunk:b-1", Kind: KindChunk, Name: "Part 1 of b", Group: "parts", Phase: PhaseRunning, groupIgnoreSize: true})
+
+	list := s.GroupMembers("g", 0)
+	if list.Total != 1 || len(list.Members) != 1 || list.Members[0].ID != "blob:a" || list.Counts[PhaseFailed] != 0 {
+		t.Fatalf("members of g = %+v", list)
+	}
+	list = s.GroupMembers("parts", 0)
+	if list.Total != 1 || len(list.Members) != 1 || list.Members[0].ID != "chunk:b-1" {
+		t.Fatalf("members of parts = %+v", list)
 	}
 }

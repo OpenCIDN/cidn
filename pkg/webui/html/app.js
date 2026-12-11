@@ -9,6 +9,8 @@ const viewPhases = view => view === 'groups' ? PHASES : PHASES.filter(p => p !==
 const DEFAULT_PHASES = ['Running', 'Pending'];
 const defaultPhases = () => new Set(DEFAULT_PHASES);
 const isDefaultPhases = set => set.size === DEFAULT_PHASES.length && DEFAULT_PHASES.every(p => set.has(p));
+// On a touch screen there is no Ctrl+Click to pick several phases with: a tap adds or removes one.
+const coarsePointer = window.matchMedia('(pointer: coarse)');
 // Kinds listed by the items view; groups have a view of their own.
 const KINDS = ['blob', 'chunk'];
 const VIEWS = ['items', 'groups', 'runners'];
@@ -36,11 +38,12 @@ const $ = id => document.getElementById(id);
 // apiURL is relative to the page, so the UI works under any path prefix (e.g. behind a proxy at /cidn/).
 const apiURL = path => 'api/' + path;
 
-// getJSON fetches an API path, failing with the HTTP status instead of a JSON parse error.
-const getJSON = path => fetch(apiURL(path)).then(r => {
-    if (!r.ok) throw new Error(`${r.status} ${r.statusText}`);
-    return r.json();
+// getText fetches an API path, failing with the HTTP status of an answer that is an error.
+const getText = path => fetch(apiURL(path)).then(r => {
+    if (!r.ok) throw Object.assign(new Error(`${r.status} ${r.statusText}`.trim()), { status: r.status });
+    return r.text();
 });
+const getJSON = path => getText(path).then(JSON.parse);
 const els = {
     list: $('list'), empty: $('empty'), conn: $('conn'), summary: $('summary'), views: $('views'),
     phaseTabs: $('phase-tabs'), kinds: $('kinds'), q: $('q'), tagSelect: $('tag-select'),
@@ -87,6 +90,8 @@ const state = {
     runnerQ: '', runnerStatuses: new Set(),
 };
 const groupsView = () => state.view === 'groups';
+// allPhases tells whether every phase of the view is shown, which the All tab stands for.
+const allPhases = () => viewPhases(state.view).every(p => state.phases.has(p));
 const runnersView = () => state.view === 'runners';
 
 // The state lives in the URL fragment, e.g. #phase=Running&q=nginx&id=blob:x.
@@ -154,7 +159,8 @@ function serverQuery() {
     return p;
 }
 
-function writeURL() {
+// stateHash returns the URL fragment that holds the state.
+function stateHash() {
     const p = serverQuery();
     if (state.view === 'items') p.delete('view');
     if (runnersView()) {
@@ -166,12 +172,26 @@ function writeURL() {
     if (state.order !== DEFAULT_ORDER[state.sort]) p.set('order', state.order);
     if (selectedId || state.id) p.set('id', selectedId || state.id);
     const qs = p.toString();
-    history.replaceState(null, '', location.pathname + (qs ? '#' + qs : ''));
+    return qs ? '#' + qs : '';
+}
+
+// What goes to another place, another view or a drawer that opens, sets pushNext: the
+// URL written next is a new entry of the history, which Back returns from. Anything
+// else, a filter or a sort, rewrites the entry it is on. pushNext is true, or what the
+// new entry is to remember.
+let pushNext = false;
+let writtenHash = location.hash; // the fragment written last, to tell a change made here from one made by the browser
+function writeURL() {
+    const hash = stateHash();
+    if (pushNext && hash !== location.hash) history.pushState(pushNext === true ? null : pushNext, '', location.pathname + hash);
+    else history.replaceState(history.state, '', location.pathname + hash);
+    pushNext = false;
+    writtenHash = location.hash;
 }
 
 // ---------- Data ----------
 const items = new Map();      // id -> entry
-const speeds = new Map();     // id -> {p, t, speed, eta}
+const speeds = new Map();     // id -> {p, t, dt, speed, eta}
 let order = [];               // sorted ids
 let rows = [];                // the list as laid out: see layoutRows
 const rowIndex = new Map();   // id -> index in rows
@@ -194,7 +214,7 @@ function trackSpeed(e) {
     const prev = speeds.get(e.id);
     const progress = e.progress || 0;
     if (!prev) {
-        speeds.set(e.id, { p: progress, t: now, speed: 0, eta: 0 });
+        speeds.set(e.id, { p: progress, t: now, dt: 0, speed: 0, eta: 0 });
         return;
     }
     const dt = (now - prev.t) / 1000;
@@ -212,7 +232,26 @@ function trackSpeed(e) {
         eta = left / speed;
         if (prev.eta) eta = eta * 0.7 + prev.eta * 0.3;
     }
-    speeds.set(e.id, { p: progress, t: now, speed, eta: Math.round(eta) });
+    speeds.set(e.id, { p: progress, t: now, dt, speed, eta: Math.round(eta) });
+}
+
+// An entry that stops making progress is not updated any more, so nothing would take its
+// speed back: it is dropped once the entry stayed silent well past the pace of its updates.
+const STALL_MS = 15000;
+function dropStalledSpeeds() {
+    const now = performance.now();
+    const stalled = new Set();
+    for (const [id, sp] of speeds) {
+        if (!sp.speed || now - sp.t <= Math.max(STALL_MS, sp.dt * 3000)) continue;
+        sp.speed = 0;
+        sp.eta = 0;
+        stalled.add(id);
+    }
+    if (!stalled.size) return;
+    for (const row of pool) if (row._e && stalled.has(row._e.id)) row._e = null;
+    if (stalled.has(selectedId)) drawerEntry = null;
+    if (state.sort === 'speed') needSort = true;
+    schedule();
 }
 
 // sortKey returns what the active sort compares, to skip re-sorting when it did not change.
@@ -382,7 +421,8 @@ const UNITS = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'];
 const narrow = window.matchMedia('(max-width: 700px)');
 function fmtBytes(n) {
     if (!n || n < 0) return '0 B';
-    const i = Math.min(Math.floor(Math.log(n) / Math.log(1024)), UNITS.length - 1);
+    // Less than a byte, as of a speed fading out, is still counted in bytes.
+    const i = Math.max(0, Math.min(Math.floor(Math.log(n) / Math.log(1024)), UNITS.length - 1));
     return (n / 1024 ** i).toFixed(i ? (narrow.matches ? 1 : 2) : 0) + ' ' + UNITS[i];
 }
 function fmtDuration(s) {
@@ -512,6 +552,14 @@ function makeRow() {
 
 const fillRow = (row, e, d) => (listView === 'groups' ? fillGroupRow : fillItemRow)(row, e, d);
 
+// setSelected marks a row as the one the drawer shows, or no longer.
+function setSelected(row, on) {
+    if (row._sel === on) return;
+    row._sel = on;
+    row.classList.toggle('sel', on);
+    if (on) row.setAttribute('aria-current', 'true'); else row.removeAttribute('aria-current');
+}
+
 // setText changes the text of a node only when it differs from what was set last.
 function setText(node, text) {
     if (node._t === text) return false;
@@ -605,7 +653,7 @@ function fillGroupRow(row, e, d) {
     setText(r.active, activeText(e));
     setTitle(r.active, e.phase === 'Running' ? 'Members are running'
         : e.active ? 'A member last arrived or finished ' + fmtTime(e.active) : '');
-    row.classList.toggle('sel', e.id === selectedId);
+    setSelected(row, e.id === selectedId);
 }
 
 function makeItemRow() {
@@ -755,7 +803,7 @@ function fillItemRow(row, e, d) {
         r.meta._key = metaKey;
         r.meta.replaceChildren(...parts.map(([c, t]) => el('span', c, t)));
     }
-    row.classList.toggle('sel', e.id === selectedId);
+    setSelected(row, e.id === selectedId);
 }
 
 let listTop = 0;
@@ -795,7 +843,7 @@ function renderList() {
             row.style.transform = `translateY(${d.top}px)`;
         }
         if (row._e !== e || row._key !== d.key) fillRow(row, e, d);
-        else row.classList.toggle('sel', e.id === selectedId);
+        else setSelected(row, e.id === selectedId);
     }
 }
 
@@ -1043,6 +1091,24 @@ function prepareRunner(r) {
     return r;
 }
 
+// A RUNNERS event lists every runner, changed or not. A runner that reads the same keeps
+// the object it had: cards and the drawer draw a runner again only when it is another one.
+const knownRunners = new Map(); // name -> {sig, r}
+function prepareRunners(list) {
+    const seen = new Set();
+    const out = list.map(raw => {
+        seen.add(raw.name);
+        const sig = JSON.stringify(raw);
+        const known = knownRunners.get(raw.name);
+        if (known && known.sig === sig) return known.r;
+        const r = prepareRunner(raw);
+        knownRunners.set(raw.name, { sig, r });
+        return r;
+    });
+    for (const name of knownRunners.keys()) if (!seen.has(name)) knownRunners.delete(name);
+    return out;
+}
+
 // applyRunners picks the runners matching the search and the selected states.
 function applyRunners() {
     const terms = [], excludes = [];
@@ -1066,6 +1132,7 @@ function applyRunners() {
 
 // showRunnerItems lists what a runner handles in the items view, of one source if given.
 function showRunnerItems(name, phases, source) {
+    pushNext = true;
     setView('items', false);
     Object.assign(state, {
         handlers: [name], sources: source ? [source] : [], phases: new Set(phases), kinds: new Set(),
@@ -1077,6 +1144,7 @@ function showRunnerItems(name, phases, source) {
 
 // openRunner switches to the runners view and selects a runner there.
 function openRunner(name) {
+    pushNext = true;
     setView('runners', false);
     state.runnerQ = '';
     state.runnerStatuses = new Set();
@@ -1085,21 +1153,28 @@ function openRunner(name) {
     filtersChanged();
 }
 
-function renderFacets() {
-    if (!facets) return;
-    const counts = facets.counts || {};
-    for (const b of els.phaseTabs.querySelectorAll('button')) {
-        const ph = b.dataset.phase;
-        b.querySelector('.count').textContent = (counts[ph] || 0).toLocaleString();
-    }
+// renderViewCounts shows how much each view holds, on its tab.
+function renderViewCounts() {
     const kinds = facets.global.kinds || {};
     const viewCounts = {
         items: (kinds.blob || 0) + (kinds.chunk || 0), groups: kinds.group || 0,
         runners: (facets.global.runnerSummary || {}).total || 0,
     };
     for (const b of els.views.querySelectorAll('button')) {
-        b.querySelector('.count').textContent = viewCounts[b.dataset.view].toLocaleString();
+        setText(b.querySelector('.count'), viewCounts[b.dataset.view].toLocaleString());
     }
+}
+
+function renderFacets() {
+    if (!facets) return;
+    const counts = facets.counts || {};
+    for (const b of els.phaseTabs.querySelectorAll('button')) {
+        const ph = b.dataset.phase;
+        const n = ph === '*' ? viewPhases(state.view).reduce((sum, p) => sum + (counts[p] || 0), 0) : counts[ph] || 0;
+        b.querySelector('.count').textContent = n.toLocaleString();
+    }
+    const kinds = facets.global.kinds || {};
+    renderViewCounts();
     for (const b of els.kinds.querySelectorAll('button')) {
         b.querySelector('.count').textContent = (kinds[b.dataset.kind] || 0).toLocaleString();
     }
@@ -1160,7 +1235,7 @@ function retentionText() {
 
 function renderResultInfo() {
     if (!ready) {
-        els.resultInfo.textContent = 'Loading…';
+        els.resultInfo.textContent = waitingForAPI ? 'Loading… the server is waiting for the API server to list what it stores.' : 'Loading…';
         return;
     }
     if (runnersView()) {
@@ -1210,9 +1285,11 @@ function renderFilterBar() {
     }
     els.q.placeholder = SEARCH_HINT[state.view];
     for (const o of els.sort.options) o.disabled = !sortAllowed(o.value, state.view);
+    // With every phase shown, the All tab is the one that is on.
+    const all = allPhases();
     for (const b of els.phaseTabs.querySelectorAll('button')) {
         const ph = b.dataset.phase;
-        b.classList.toggle('on', state.phases.has(ph));
+        b.classList.toggle('on', ph === '*' ? all : !all && state.phases.has(ph));
         b.setAttribute('aria-pressed', b.classList.contains('on'));
     }
     for (const b of els.kinds.querySelectorAll('button')) {
@@ -1310,6 +1387,7 @@ setInterval(() => {
     drawerEntry = null;
     schedule();
 }, 30000);
+setInterval(dropStalledSpeeds, 5000);
 // The runners view shows how long hosts stay throttled and runners silent: keep those current.
 setInterval(() => {
     if (!runnersView()) return;
@@ -1335,9 +1413,11 @@ for (const row of els.filters.querySelectorAll('.frow')) {
 // ---------- Drawer ----------
 const MEMBERS_REFRESH = 2000; // least time, in ms, between two loads of a group's members
 let membersFor = null;
-let membersCache = null; // members of membersFor; null until they loaded once
+let membersCache = null; // what the server lists of membersFor: {total, counts, members}; null until it loaded once
+let membersText = '';    // the answer membersCache was read from
 let membersError = null; // why loading them failed
-let membersBox = null;   // the element showing them; replaced on every drawer render
+let membersBox = null;   // the element showing them
+let memberParts = new Map(); // key -> {sig, node, member}: what the list is made of
 let membersSeq = 0;      // changes with membersFor, to drop answers for another group
 let membersLoading = false;
 let membersNext = 0;     // earliest time of the next load
@@ -1345,18 +1425,24 @@ let membersTimer = 0;
 
 function openDrawer(id, entry) {
     selectedId = id;
+    entryError = '';
     selectedEntry = entry || items.get(id) || null;
     membersFor = null;
     els.drawer.hidden = false;
     renderDrawer(true);
     schedule();
-    // A blob or chunk the filters left out of the list, e.g. the blob of listed chunks.
-    if (!selectedEntry && /^(blob|chunk):/.test(id)) {
+    // An entry the filters left out of the list, e.g. the blob of listed chunks or a group named by a link.
+    if (!selectedEntry && /^(blob|chunk|group):/.test(id)) {
         loadingEntry = id;
         renderDrawer(true);
         getJSON('entry?id=' + encodeURIComponent(id))
             .then(e => { if (selectedId === id && !items.has(id)) selectedEntry = e; })
-            .catch(err => console.error('entry', id, err))
+            .catch(err => {
+                // 404: it is not stored any more. Anything else is worth telling.
+                if (err.status === 404) return;
+                console.error('entry', id, err);
+                if (selectedId === id) entryError = String(err.message || err);
+            })
             .finally(() => {
                 if (loadingEntry === id) loadingEntry = null;
                 if (selectedId === id) renderDrawer(true);
@@ -1369,60 +1455,107 @@ function closeDrawer() {
     selectedId = null;
     selectedEntry = null;
     state.id = '';
-    writeURL();
+    // Opening the drawer made an entry of the history. Closing it goes back to the one
+    // before, unless the list changed since: Back would then undo that as well.
+    const st = history.state;
+    if (!pushNext && st && st.from === stateHash()) history.back();
+    else writeURL();
     schedule();
 }
 
 let drawerEntry = null;
 let loadingEntry = null; // id of the entry being fetched for the drawer
+let entryError = '';     // why fetching the selected entry failed, unless it is just gone
+
+// The drawer of an entry is made of parts, each with a key and a text that tells what it
+// shows. An update draws the parts that read differently again and leaves the others
+// alone, with what is selected in them: a running entry changes every second.
+let drawerParts = new Map(); // key -> {sig, nodes}
+let drawerFor = null;        // id of the entry the parts are of
+
+// syncChildren makes nodes the children of parent without moving those already in place.
+function syncChildren(parent, nodes) {
+    const keep = new Set(nodes);
+    for (const n of [...parent.childNodes]) if (!keep.has(n)) n.remove();
+    nodes.forEach((n, i) => {
+        if (parent.childNodes[i] !== n) parent.insertBefore(n, parent.childNodes[i] || null);
+    });
+}
+
 function renderDrawer(force) {
     const e = items.get(selectedId) || selectedEntry;
     if (!e) {
         const loading = loadingEntry === selectedId;
-        els.dTitle.textContent = loading ? (ghosts.get(selectedId) || {}).name || selectedId : selectedId + ' (no longer available)';
-        if (loading) {
-            els.dIcon.firstElementChild.setAttribute('href', '#icon-idle');
-            els.dBody.replaceChildren(el('p', '', 'Loading…'));
-        }
+        els.dTitle.textContent = loading || entryError ? (ghosts.get(selectedId) || {}).name || selectedId : selectedId + ' (no longer available)';
+        els.dIcon.firstElementChild.setAttribute('href', '#icon-idle');
+        // Not left as it was: it showed another entry, or that this one was loading.
+        els.dBody.replaceChildren(loading ? el('p', '', 'Loading…')
+            : entryError ? el('p', 'err', 'Could not load it: ' + entryError)
+                : el('p', 'hint', 'It is not stored any more: removed, or released after it finished.'));
+        drawerFor = null;
         drawerEntry = null;
         return;
     }
     if (!force && e === drawerEntry) return;
     drawerEntry = e;
-    els.dTitle.textContent = e.name;
+    if (els.dTitle.textContent !== e.name) els.dTitle.textContent = e.name;
     if (e.kind === 'runner') {
+        drawerFor = null;
         renderRunnerDrawer(e);
         return;
     }
     els.dIcon.firstElementChild.setAttribute('href', '#icon-' + e.phase);
 
-    const dl = el('dl');
-    const row = (k, v) => { dl.append(el('dt', '', k)); const d = el('dd'); d.append(v); dl.append(d); };
+    if (drawerFor !== e.id) {
+        drawerFor = e.id;
+        drawerParts.clear();
+    }
+    const parts = new Map();
+    // part returns the nodes of a part: those it had if sig is what it was, else new ones.
+    const part = (key, sig, build) => {
+        let p = drawerParts.get(key);
+        if (!p || p.sig !== sig) p = { sig, nodes: build() };
+        parts.set(key, p);
+        return p.nodes;
+    };
+    const rows = [];
+    // row adds a line to the description: a text, or what build returns for sig, which
+    // names everything build reads.
+    const row = (k, v, sig) => {
+        const text = typeof v === 'string';
+        rows.push(...part('row:' + k, text ? v : sig, () => {
+            const d = el('dd');
+            d.append(text ? v : v());
+            return [el('dt', '', k), d];
+        }));
+    };
+    const link = (text, title, action) => {
+        const a = el('a', 'link-btn', text);
+        a.href = '#';
+        a.title = title;
+        a.onclick = ev => { ev.preventDefault(); action(); };
+        return a;
+    };
+
     row('ID', e.id);
     row('Kind', e.kind);
     row('Phase', e.phase);
     if (e.parent) {
         // The blob may not be listed under the current filters; it is fetched then.
-        const blob = items.get(e.parent);
+        const parent = e.parent;
+        const blob = items.get(parent);
         const m = PART_NAME.exec(e.name);
-        const a = el('a', 'link-btn', blob ? blob.name : m ? m[2] : e.parent.replace(/^blob:/, ''));
-        a.href = '#';
-        a.title = 'Open the blob this chunk is a part of';
-        a.onclick = ev => { ev.preventDefault(); selectItem(e.parent); };
-        row('Blob', a);
+        const label = blob ? blob.name : m ? m[2] : parent.replace(/^blob:/, '');
+        row('Blob', () => link(label, 'Open the blob this chunk is a part of', () => selectItem(parent)), parent + '\n' + label);
     }
     if (e.group) {
-        const a = el('a', 'link-btn', e.group);
-        a.href = '#';
-        a.title = 'Open the group in the Groups view';
-        a.onclick = ev => { ev.preventDefault(); openGroup(e.group); };
-        const members = el('a', 'link-btn', 'list members');
-        members.href = '#';
-        members.title = 'List the members of the group in the Items view';
-        members.onclick = ev => { ev.preventDefault(); setGroup(e.group); };
-        const box = el('span');
-        box.append(a, ' · ', members);
-        row('Group', box);
+        const group = e.group;
+        row('Group', () => {
+            const box = el('span');
+            box.append(link(group, 'Open the group in the Groups view', () => openGroup(group)), ' · ',
+                link('list members', 'List the members of the group in the Items view', () => setGroup(group)));
+            return box;
+        }, group);
     }
     if (e.tags && e.tags.length) row('Tags', e.tags.join(', '));
     if (e.total) row('Size', fmtBytes(e.total));
@@ -1436,11 +1569,8 @@ function renderDrawer(force) {
     if (e.sources && e.sources.length) row('Source', e.sources.join(', '));
     if (e.handler && e.kind === 'chunk') {
         // Chunks are handled by runners.
-        const a = el('a', 'link-btn', e.handler);
-        a.href = '#';
-        a.title = 'Open the runner in the Runners view';
-        a.onclick = ev => { ev.preventDefault(); openRunner(e.handler); };
-        row('Handler', a);
+        const handler = e.handler;
+        row('Handler', () => link(handler, 'Open the runner in the Runners view', () => openRunner(handler)), 'runner:' + handler);
     } else if (e.handler) {
         row('Handler', e.handler);
     }
@@ -1461,27 +1591,42 @@ function renderDrawer(force) {
     }
     row('Retention', retentionOf(e));
 
+    const dl = part('dl', '', () => [el('dl')])[0];
     const nodes = [dl];
     if (e.errors && e.errors.length) {
-        nodes.push(el('h3', '', 'Errors'), el('pre', '', e.errors.join('\n')));
+        const text = e.errors.join('\n');
+        nodes.push(...part('errors', text, () => [el('h3', '', 'Errors'), el('pre', '', text)]));
     }
-    if (e.kind === 'group') {
-        const bar = el('div', 'bar members-bar');
-        bar.style.background = memberBar(e.members || {});
-        const actions = el('div', 'member-actions');
-        const btn = (label, phases) => {
-            const b = el('button', 'ctl', label);
-            b.type = 'button';
-            b.onclick = () => showGroup(e.name, phases);
-            return b;
-        };
-        if (e.members && e.members.failed) actions.append(btn(`List failed members (${e.members.failed})`, ['Failed']));
-        actions.append(btn('List all members in Items', viewPhases('items')));
-        const box = el('div', 'members');
-        nodes.push(el('h3', '', 'Members'), bar, actions, box);
-        renderMembers(box, e.name);
+    if (isGroup) {
+        const name = e.name;
+        const m = e.members || {};
+        const bg = memberBar(m);
+        nodes.push(...part('members', '', () => [el('h3', '', 'Members')]));
+        nodes.push(...part('members:bar', bg, () => {
+            const bar = el('div', 'bar members-bar');
+            bar.style.background = bg;
+            return [bar];
+        }));
+        nodes.push(...part('members:actions', name + '\n' + (m.failed || 0), () => {
+            const actions = el('div', 'member-actions');
+            const btn = (label, phases) => {
+                const b = el('button', 'ctl', label);
+                b.type = 'button';
+                b.onclick = () => showGroup(name, phases);
+                return b;
+            };
+            if (m.failed) actions.append(btn(`List failed members (${m.failed})`, ['Failed']));
+            actions.append(btn('List all members in Items', viewPhases('items')));
+            return [actions];
+        }));
+        // The list of the members stays, and is filled again when it loaded anew.
+        membersBox = part('members:list', name, () => [el('div', 'members')])[0];
+        nodes.push(membersBox);
     }
-    els.dBody.replaceChildren(...nodes);
+    drawerParts = parts;
+    syncChildren(dl, rows);
+    syncChildren(els.dBody, nodes);
+    if (isGroup) renderMembers(e.name);
 }
 
 // renderRunnerDrawer shows everything a runner reports and what it holds.
@@ -1551,56 +1696,92 @@ function renderRunnerDrawer(r) {
     els.dBody.replaceChildren(...nodes);
 }
 
-// renderMembers lists a group's members by phase, failed first, with the failure of each.
-// It is called whenever the group changed, and loads the members again each time.
-function renderMembers(box, name) {
-    membersBox = box;
+// renderMembers lists a group's members by phase, failed first, with the failure of each,
+// in membersBox. It is called whenever the group changed, and loads the members again
+// each time; the list is drawn again when what loaded differs from what it shows.
+function renderMembers(name) {
     if (membersFor !== name) {
         membersFor = name;
         membersCache = null;
+        memberParts.clear();
+        membersText = '';
         membersError = null;
         membersSeq++;
         membersLoading = false;
         membersNext = 0;
         clearTimeout(membersTimer);
         membersTimer = 0;
+        fillMembers();
+    } else if (!membersBox.firstChild) {
+        fillMembers();
     }
-    fillMembers();
     loadMembers();
 }
 
 function fillMembers() {
     const box = membersBox;
     // A re-render while loading or after a failure keeps showing that state.
-    if (membersError) { box.replaceChildren(el('p', 'err', String(membersError))); return; }
-    if (!membersCache) { box.replaceChildren(el('p', '', 'Loading…')); return; }
+    if (membersError || !membersCache) {
+        memberParts.clear();
+        box.replaceChildren(membersError ? el('p', 'err', String(membersError)) : el('p', '', 'Loading…'));
+        return;
+    }
+    // Like the drawer, the list keeps the nodes that read the same: a member that runs
+    // changes with every load, the hundreds listed with it do not.
+    const parts = new Map();
+    const part = (key, sig, build) => {
+        let p = memberParts.get(key);
+        if (!p || p.sig !== sig) p = { sig, node: build() };
+        parts.set(key, p);
+        return p;
+    };
     const byPhase = { Failed: [], Running: [], Pending: [], Succeeded: [] };
-    // Parts of another member (chunks of a blob) are not listed, unless there is nothing else.
-    const primary = membersCache.filter(m => !m.part);
-    const list = primary.length ? primary : membersCache;
-    for (const m of list) (byPhase[m.phase] || byPhase.Pending).push(m);
+    // The server leaves out the parts of another member (the chunks of a blob), and lists
+    // no more than a few hundred members of each phase: counts tells how many there are.
+    const counts = membersCache.counts || {};
+    for (const m of membersCache.members) (byPhase[m.phase] || byPhase.Pending).push(m);
     const sections = [];
     for (const [phase, list] of Object.entries(byPhase)) {
-        if (!list.length) continue;
-        const ul = el('ul');
-        ul.append(...list.map(m => {
-            const li = el('li');
-            const main = el('div', 'line');
-            main.append(icon(m.phase), el('span', 'name', m.name));
-            if (m.statusCode) main.append(el('span', 'code', 'HTTP ' + m.statusCode));
-            main.append(el('span', 'right', sizeText(m)));
-            li.append(main);
-            if (m.errors && m.errors.length) {
-                const err = el('div', 'err', m.errors.join(' | '));
-                err.title = m.errors.join('\n');
-                li.append(err);
-            }
-            li.onclick = () => selectItem(m.id, m);
-            return li;
-        }));
-        sections.push(el('h4', 'c-' + { Failed: 'fail', Running: 'run', Pending: 'pen', Succeeded: 'ok' }[phase], `${phase} · ${list.length}`), ul);
+        const total = Math.max(counts[phase] || 0, list.length);
+        if (!total) continue;
+        const lines = list.map(m => {
+            const size = sizeText(m);
+            const errors = m.errors || [];
+            const p = part(m.id, [m.phase, m.name, m.statusCode || '', size, ...errors].join('\n'), () => {
+                const li = el('li');
+                const main = el('div', 'line');
+                main.append(icon(m.phase), el('span', 'name', m.name));
+                if (m.statusCode) main.append(el('span', 'code', 'HTTP ' + m.statusCode));
+                main.append(el('span', 'right', size));
+                li.append(main);
+                if (errors.length) {
+                    const err = el('div', 'err', errors.join(' | '));
+                    err.title = errors.join('\n');
+                    li.append(err);
+                }
+                li.onclick = () => selectItem(m.id, parts.get(m.id).member);
+                return li;
+            });
+            p.member = m; // what a click opens the drawer with, should the list not hold it
+            return p.node;
+        });
+        if (total > list.length) {
+            const group = membersFor;
+            const text = `${(total - list.length).toLocaleString()} more: list them in Items`;
+            lines.push(part('more:' + phase, group + '\n' + text, () => {
+                const more = el('li', 'more', text);
+                more.title = `List the ${phase.toLowerCase()} members of the group in the Items view`;
+                more.onclick = () => showGroup(group, [phase]);
+                return more;
+            }).node);
+        }
+        const head = `${phase} · ${total.toLocaleString()}`;
+        const ul = part('list:' + phase, '', () => el('ul')).node;
+        syncChildren(ul, lines);
+        sections.push(part('head:' + phase, head, () => el('h4', 'c-' + { Failed: 'fail', Running: 'run', Pending: 'pen', Succeeded: 'ok' }[phase], head)).node, ul);
     }
-    box.replaceChildren(...sections);
+    memberParts = parts;
+    syncChildren(box, sections);
 }
 
 // loadMembers fetches the members of the group in the drawer. Requests do not overlap and
@@ -1615,24 +1796,32 @@ function loadMembers() {
     const seq = membersSeq;
     const started = performance.now();
     membersLoading = true;
-    getJSON('group?name=' + encodeURIComponent(membersFor)).then(list => {
+    let changed = false;
+    getText('group?name=' + encodeURIComponent(membersFor)).then(text => {
         if (seq !== membersSeq) return;
-        membersCache = list;
+        changed = text !== membersText || !!membersError;
+        if (text !== membersText) {
+            membersCache = JSON.parse(text);
+            membersText = text;
+        }
         membersError = null;
-    }, err => {
+    }).catch(err => {
         // A list that loaded before stays; the next change of the group tries again.
-        if (seq === membersSeq && !membersCache) membersError = err;
+        if (seq !== membersSeq || membersCache) return;
+        membersError = err;
+        changed = true;
     }).then(() => {
         if (seq !== membersSeq) return;
         membersLoading = false;
         const now = performance.now();
         membersNext = now + Math.max(MEMBERS_REFRESH, (now - started) * 10);
-        fillMembers();
+        if (changed) fillMembers();
     });
 }
 
 // showGroup lists the members of a group in the given phases, in the items view.
 function showGroup(name, phases) {
+    pushNext = true;
     state.view = 'items';
     state.group = name;
     state.phases = new Set(phases);
@@ -1643,6 +1832,7 @@ function showGroup(name, phases) {
 
 // openGroup switches to the groups view and selects a group there.
 function openGroup(name) {
+    pushNext = true;
     setView('groups', false);
     state.phases = new Set(PHASES);
     state.q = '';
@@ -1661,7 +1851,10 @@ function fitPhases() {
 // setView switches between the items, the groups and the runners view.
 function setView(view, reconnect = true) {
     if (view === state.view) return;
+    pushNext = true;
+    const all = allPhases();
     state.view = view;
+    if (all) state.phases = new Set(viewPhases(view)); // every phase of this view, then
     fitPhases();
     if (!sortAllowed(state.sort, view)) {
         state.sort = 'status';
@@ -1676,6 +1869,8 @@ function setView(view, reconnect = true) {
 }
 
 function selectItem(id, fallback) {
+    // Back closes the drawer; going from one entry to another in it is no place to go back to.
+    if (els.drawer.hidden) pushNext = { from: location.hash };
     state.id = id;
     appliedId = id;
     openDrawer(id, fallback);
@@ -1715,50 +1910,47 @@ function applySelection() {
             openDrawer(id, r);
             requestAnimationFrame(() => { const card = cards.get(id); if (card) card.scrollIntoView({ block: 'nearest' }); });
         }
-    } else if (/^(blob|chunk):/.test(id)) {
+    } else if (/^(blob|chunk|group):/.test(id)) {
         // Not listed under the current filters: the drawer fetches it. The blob of
         // listed chunks has a row all the same.
         scrollToItem(id);
         openDrawer(id);
-    } else if (id.startsWith('group:')) {
-        openDrawer(id, null);
-        getJSON('group?name=' + encodeURIComponent(id.slice(6))).then(list => {
-            if (selectedId === id && list.length) {
-                const done = list.filter(m => m.phase === 'Succeeded').length;
-                selectedEntry = { id, kind: 'group', name: id.slice(6), phase: done === list.length ? 'Succeeded' : 'Running', updated: Date.now(), members: { total: list.length } };
-                renderDrawer(true);
-            }
-        }).catch(err => console.error('group', id, err));
     }
 }
 
 // Back/forward or an edited URL: adopt the new state, reconnecting only if the server filter changed.
-window.addEventListener('hashchange', () => {
+function urlChanged() {
+    if (location.hash === writtenHash) return; // written here, or already adopted
+    pushNext = false;
     const before = serverQuery().toString();
     readURL();
-    writeURL(); // normalize, e.g. a bare #group:x anchor; replaceState fires no hashchange
+    // The drawer follows the URL: closed when it names no entry, opened below for another one.
+    if (state.id !== selectedId) {
+        selectedId = null;
+        selectedEntry = null;
+        if (!state.id) els.drawer.hidden = true;
+    }
+    writeURL(); // normalize, e.g. a bare #group:x anchor
     renderFilterBar();
     if (serverQuery().toString() !== before) connect();
     else if (runnersView()) applyRunners();
     else { needSort = true; schedule(); }
-    if (!state.id && !els.drawer.hidden) {
-        els.drawer.hidden = true;
-        selectedId = null;
-        selectedEntry = null;
-    }
     appliedId = null;
     applySelection();
-});
+}
+// Going through the history fires both, an edited URL the second at least.
+window.addEventListener('popstate', urlChanged);
+window.addEventListener('hashchange', urlChanged);
 
 // ---------- Streaming ----------
 let es = null;
 let retryDelay = 1000;
 let retryTimer = 0;
 
-function setConn(s, text) {
+function setConn(s, text, title) {
     els.conn.dataset.state = s;
     els.conn.textContent = text || s;
-    els.conn.title = text || s;
+    els.conn.title = title || text || s;
 }
 
 // While a new snapshot loads, the old list stays on screen (dimmed after a moment)
@@ -1805,10 +1997,37 @@ function finishLoad() {
     schedule();
 }
 
+// A tab left in the background keeps its stream open, and the server watching for it,
+// with nobody looking; a browser also allows only a few connections to one host, which
+// forgotten tabs use up. A tab hidden for a while closes its stream and keeps what it
+// shows; back in view it loads the list again.
+const HIDDEN_PAUSE_MS = 60000;
+let paused = false;
+let pauseTimer = 0;
+function pause() {
+    paused = true;
+    clearTimeout(retryTimer);
+    clearTimeout(connectTimer);
+    clearTimeout(dimTimer);
+    els.list.classList.remove('loading');
+    if (es) es.close();
+    es = null;
+    setConn('paused', 'paused', 'Paused while the tab is in the background; it loads again when shown');
+}
+document.addEventListener('visibilitychange', () => {
+    clearTimeout(pauseTimer);
+    if (document.hidden) pauseTimer = setTimeout(pause, HIDDEN_PAUSE_MS);
+    else if (paused) connect();
+});
+
+let waitingForAPI = false;  // the stream said that the server waits for the API server
 let connectedQuery = null; // the server query of the current stream
 function connect() {
     clearTimeout(retryTimer);
     if (es) es.close();
+    // Paused: the tab connects, with the filters it has by then, when it is shown again.
+    if (paused && document.hidden) return;
+    paused = false;
     stagingView = state.view;
     beginLoad();
     setConn('connecting', 'loading');
@@ -1821,7 +2040,7 @@ function connect() {
         try { data = JSON.parse(ev.data); } catch (err) { console.error('bad event', ev.type, err); return; }
         fn(data);
     };
-    src.addEventListener('HELLO', json(beginLoad));
+    src.addEventListener('HELLO', json(() => { waitingForAPI = false; beginLoad(); }));
     src.addEventListener('SNAPSHOT', json(list => {
         if (!staging) return upsert(list);
         for (const e of list) staging.set(e.id, e);
@@ -1835,16 +2054,35 @@ function connect() {
     src.addEventListener('UPSERT', json(upsert));
     src.addEventListener('REMOVE', json(remove));
     src.addEventListener('FACETS', json(f => {
+        // The global facets come with the first event and then only when they changed.
+        const last = staging ? stagingFacets : facets;
+        if (!f.global && last) f.global = last.global;
+        if (!f.global) return;
         if (staging) { stagingFacets = f; return; }
         facets = f; renderFacets(); renderSummary();
     }));
+    // The runner summary changes with every tick of a busy runner; the other facets do not.
+    src.addEventListener('SUMMARY', json(sum => {
+        const f = staging ? stagingFacets : facets;
+        if (!f) return;
+        f.global.runnerSummary = sum;
+        if (staging) return;
+        renderViewCounts(); renderSummary();
+    }));
     src.addEventListener('RUNNERS', json(list => {
-        list = list.map(prepareRunner);
+        list = prepareRunners(list);
         if (staging) { stagingRunners = list; return; }
         runners = list;
         if (runnersView()) applyRunners();
     }));
     src.addEventListener('RESET', () => setConn('connecting', 'resyncing'));
+    // No snapshot yet: the server lists what the API server stores, or cannot reach it.
+    src.addEventListener('WAITING', () => {
+        if (es !== src) return;
+        waitingForAPI = true;
+        setConn('connecting', 'waiting for the API server', 'The server is still listing Blobs and Chunks from the API server, or cannot reach it');
+        renderResultInfo();
+    });
     src.onerror = () => {
         if (es !== src) return;
         if (src.readyState === EventSource.CLOSED) {
@@ -1872,6 +2110,7 @@ function filtersChanged(delay = 0) {
 }
 
 function setGroup(name) {
+    pushNext = true;
     setView('items', false);
     state.group = name;
     filtersChanged();
@@ -1882,7 +2121,10 @@ els.phaseTabs.addEventListener('click', ev => {
     const b = ev.target.closest('button');
     if (!b) return;
     const ph = b.dataset.phase;
-    if (ev.ctrlKey || ev.metaKey || ev.shiftKey) {
+    const all = allPhases();
+    if (ph === '*') {
+        state.phases = all ? defaultPhases() : new Set(viewPhases(state.view)); // All again goes back to the default
+    } else if (ev.ctrlKey || ev.metaKey || ev.shiftKey || (coarsePointer.matches && !all)) {
         state.phases.has(ph) ? state.phases.delete(ph) : state.phases.add(ph);
     } else if (state.phases.size === 1 && state.phases.has(ph)) {
         state.phases = defaultPhases(); // clicking the only selected phase goes back to the default
@@ -2010,12 +2252,29 @@ els.list.addEventListener('click', ev => {
 });
 
 els.dClose.addEventListener('click', closeDrawer);
+// moveSelection selects the row below (1) or above (-1) the selected one. It tells
+// whether there is a selected row to go from.
+function moveSelection(step) {
+    const i = rowIndex.get(selectedId);
+    if (i === undefined) return false;
+    const d = rows[i + step];
+    if (d) selectItem(d.id);
+    return true;
+}
+const SELECTION_KEYS = { ArrowDown: 1, j: 1, ArrowUp: -1, k: -1 };
+
 document.addEventListener('keydown', ev => {
     if (ev.key === 'Escape' && !els.drawer.hidden) closeDrawer();
-    if (ev.key === '/' && document.activeElement.tagName !== 'INPUT') {
+    const typing = /^(INPUT|SELECT|TEXTAREA)$/.test(document.activeElement.tagName);
+    if (ev.key === '/' && !typing) {
         ev.preventDefault();
         els.q.focus();
     }
+    // With an entry open in the drawer, the arrow keys, or j and k, go through the list;
+    // without one they scroll the page as they do anywhere.
+    const step = SELECTION_KEYS[ev.key];
+    if (!step || typing || ev.ctrlKey || ev.metaKey || ev.altKey || runnersView() || els.drawer.hidden) return;
+    if (moveSelection(step)) ev.preventDefault();
 });
 
 // ---------- Boot ----------

@@ -47,6 +47,9 @@ type batchItem struct {
 type batch struct {
 	items  []batchItem
 	facets []byte // global facets JSON; nil if unchanged
+	// summary is the JSON of the runner summary, when it changed and the facets,
+	// which hold it too, did not.
+	summary []byte
 	// runners is the JSON of every runner, for the subscribers listing them; nil if unchanged.
 	runners []byte
 }
@@ -96,6 +99,11 @@ type Store struct {
 	codes      valueCounter
 	ttls       valueCounter
 	facetDirty bool
+	// summaryDirty is set when the runner summary may differ from lastSummary, the
+	// JSON last given to subscribers. It changes with every tick of a busy runner,
+	// while the rest of the facets only follows what entries exist.
+	summaryDirty bool
+	lastSummary  []byte
 
 	// chunks, runners and blobCodes track every Chunk, shown or not, for runner
 	// throughput and for the source status code of failed Blobs.
@@ -403,7 +411,8 @@ func (s *Store) Subscribe(f Filter) (*subscriber, []*Entry, []byte) {
 	}
 
 	s.mu.Lock()
-	if len(s.subs) == 0 {
+	first := len(s.subs) == 0
+	if first {
 		// Nobody needs the changes accumulated so far: the snapshot covers them.
 		clear(s.pending)
 	}
@@ -423,6 +432,12 @@ func (s *Store) Subscribe(f Filter) (*subscriber, []*Entry, []byte) {
 		}
 	}
 	fj := s.facetsJSON()
+	if first {
+		// Nor the facets, which the snapshot holds as they are now.
+		s.facetDirty = false
+		s.summaryDirty = false
+		s.lastSummary, _ = json.Marshal(s.runnerSummary())
+	}
 	if f.Runners {
 		sub.runners, _ = json.Marshal(s.runnerFacets())
 		// With others listing the runners, lastRunners is left alone: they may
@@ -465,22 +480,30 @@ func (s *Store) Flush() {
 		s.mu.Unlock()
 		return
 	}
-	if len(s.pending) == 0 && !s.facetDirty {
-		s.mu.Unlock()
-		return
-	}
-	b := &batch{items: make([]batchItem, 0, len(s.pending))}
-	for id, old := range s.pending {
-		e := s.entries[id]
-		if old == nil && e == nil {
-			continue
+	b := &batch{}
+	if len(s.pending) != 0 {
+		b.items = make([]batchItem, 0, len(s.pending))
+		for id, old := range s.pending {
+			e := s.entries[id]
+			if old == nil && e == nil {
+				continue
+			}
+			b.items = append(b.items, batchItem{id: id, old: old, new: e})
 		}
-		b.items = append(b.items, batchItem{id: id, old: old, new: e})
+		clear(s.pending)
 	}
-	clear(s.pending)
-	if s.facetDirty {
-		b.facets = s.facetsJSON()
+	if s.facetDirty || s.summaryDirty {
+		// The facets hold the summary: it goes on its own only when they are not sent.
+		data, _ := json.Marshal(s.runnerSummary())
+		changed := !bytes.Equal(data, s.lastSummary)
+		s.lastSummary = data
+		if s.facetDirty {
+			b.facets = s.facetsJSON()
+		} else if changed {
+			b.summary = data
+		}
 		s.facetDirty = false
+		s.summaryDirty = false
 	}
 	// A heartbeat that reports what the last one did changes nothing to show.
 	if s.runnersDirty && s.listsRunners() {
@@ -490,6 +513,11 @@ func (s *Store) Flush() {
 			b.runners = data
 		}
 		s.runnersDirty = false
+	}
+	if len(b.items) == 0 && b.facets == nil && b.summary == nil && b.runners == nil {
+		// Nothing a client could be told, e.g. a runner heartbeat that reports the same.
+		s.mu.Unlock()
+		return
 	}
 	subs := make([]*subscriber, 0, len(s.subs))
 	for sub := range s.subs {
@@ -518,27 +546,73 @@ func (s *Store) Flush() {
 	}
 }
 
-// GroupMembers returns the member entries of a group sorted by name.
-func (s *Store) GroupMembers(name string) []*Entry {
+// GroupMemberList is what a client is told of the members of a group.
+type GroupMemberList struct {
+	// Total is the number of members the counts add up to.
+	Total int `json:"total"`
+	// Counts is the number of members in each phase, listed below or not.
+	Counts map[string]int `json:"counts"`
+	// Members holds the members by phase, failed ones first, then by name;
+	// of each phase no more than the limit asked for.
+	Members []*Entry `json:"members"`
+}
+
+// memberPhases is the order members are listed in: what went wrong first, then
+// what is going on, and last what is done.
+var memberPhases = [...]string{PhaseFailed, PhaseRunning, PhasePending, PhaseSucceeded}
+
+func memberRank(phase string) int {
+	for i, p := range memberPhases {
+		if p == phase {
+			return i
+		}
+	}
+	return len(memberPhases)
+}
+
+// GroupMembers returns the members of a group, at most limit of each phase; a limit
+// of 0 or less returns them all. A group can hold more members than a client can
+// show, and it asks again whenever the group changes. Parts of another member, the
+// chunks of a blob, are left out unless the group holds nothing else.
+func (s *Store) GroupMembers(name string, limit int) GroupMemberList {
+	out := GroupMemberList{Counts: map[string]int{}, Members: []*Entry{}}
 	s.mu.Lock()
 	g := s.groups[name]
 	if g == nil {
 		s.mu.Unlock()
-		return nil
+		return out
 	}
-	out := make([]*Entry, 0, len(g.members))
+	members := make([]*Entry, 0, len(g.members))
+	parts := 0
 	for id := range g.members {
 		if e := s.entries[id]; e != nil {
-			out = append(out, e)
+			members = append(members, e)
+			if e.groupIgnoreSize {
+				parts++
+			}
 		}
 	}
 	s.mu.Unlock()
-	slices.SortFunc(out, func(a, b *Entry) int {
+
+	if parts > 0 && parts < len(members) {
+		members = slices.DeleteFunc(members, func(e *Entry) bool { return e.groupIgnoreSize })
+	}
+	slices.SortFunc(members, func(a, b *Entry) int {
+		if c := cmp.Compare(memberRank(a.Phase), memberRank(b.Phase)); c != 0 {
+			return c
+		}
 		if c := cmp.Compare(a.Name, b.Name); c != 0 {
 			return c
 		}
 		return cmp.Compare(a.ID, b.ID)
 	})
+	out.Total = len(members)
+	for _, e := range members {
+		out.Counts[e.Phase]++
+		if limit <= 0 || out.Counts[e.Phase] <= limit {
+			out.Members = append(out.Members, e)
+		}
+	}
 	return out
 }
 
