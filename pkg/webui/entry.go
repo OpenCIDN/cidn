@@ -138,6 +138,18 @@ type Entry struct {
 	// Updated is the time of the last visible change in unix milliseconds.
 	Updated int64 `json:"updated"`
 
+	// The fields below are only set for groups. A group lives as long as members keep
+	// arriving, so it reports what is left to do and when it last saw activity instead
+	// of a progress and a creation time, which would mix in members that finished long ago.
+
+	// Active is when a member was last created or last completed, in unix seconds.
+	Active int64 `json:"active,omitempty"`
+	// Remaining is the number of bytes the unfinished members still have to transfer.
+	Remaining int64 `json:"remaining,omitempty"`
+	// Unsized is the number of unfinished members whose size is not known yet;
+	// Remaining does not account for them.
+	Unsized int64 `json:"unsized,omitempty"`
+
 	// groupIgnoreSize marks a part of another group member (group-ignore-size annotation).
 	groupIgnoreSize bool `json:"-"`
 	// Part is groupIgnoreSize as sent to clients.
@@ -157,7 +169,8 @@ func sameContent(a, b *Entry) bool {
 		a.SucceededChunks != b.SucceededChunks || a.FailedChunks != b.FailedChunks ||
 		a.Created != b.Created || a.groupIgnoreSize != b.groupIgnoreSize ||
 		a.Handler != b.Handler || a.Priority != b.Priority || a.Retry != b.Retry || a.MaxRetry != b.MaxRetry ||
-		a.Completed != b.Completed || a.StatusCode != b.StatusCode || a.TTL != b.TTL {
+		a.Completed != b.Completed || a.StatusCode != b.StatusCode || a.TTL != b.TTL ||
+		a.Active != b.Active || a.Remaining != b.Remaining || a.Unsized != b.Unsized {
 		return false
 	}
 	if (a.Members == nil) != (b.Members == nil) || (a.Members != nil && *a.Members != *b.Members) {
@@ -397,6 +410,17 @@ type groupAgg struct {
 	pending, running, succeeded, failed int64
 	idle                                int64
 	created                             int64
+	// active is the latest creation or completion time of any member seen so far.
+	// Like created it is not recomputed when members leave.
+	active int64
+	// remaining and unsized describe the unfinished members: the bytes they have left,
+	// and how many of them have no size yet.
+	remaining, unsized int64
+}
+
+// unfinished reports whether a member in the given normalized phase still has work to do.
+func unfinished(phase string) bool {
+	return phase != PhaseSucceeded && phase != PhaseFailed
 }
 
 func newGroupAgg(name string) *groupAgg {
@@ -410,6 +434,7 @@ func (g *groupAgg) apply(e *Entry, sign int64) {
 		if e.Created > 0 && (g.created == 0 || e.Created < g.created) {
 			g.created = e.Created
 		}
+		g.active = max(g.active, e.Created, e.Completed)
 	} else {
 		delete(g.members, e.ID)
 	}
@@ -426,6 +451,13 @@ func (g *groupAgg) apply(e *Entry, sign int64) {
 	g.succeeded += sign * e.SucceededChunks
 	g.failed += sign * e.FailedChunks
 	g.idle += sign * (e.ChunksNumber - (e.PendingChunks + e.RunningChunks + e.SucceededChunks + e.FailedChunks))
+	if unfinished(e.Phase) {
+		if e.Total > 0 {
+			g.remaining += sign * max(0, e.Total-e.Progress)
+		} else {
+			g.unsized += sign
+		}
+	}
 }
 
 // entry builds the aggregate entry of the group.
@@ -448,6 +480,9 @@ func (g *groupAgg) entry(prev *Entry) *Entry {
 		FailedChunks:    g.failed,
 		Members:         &shown,
 		Created:         g.created,
+		Active:          g.active,
+		Remaining:       g.remaining,
+		Unsized:         g.unsized,
 	}
 
 	hasFailed := stats.Failed > 0

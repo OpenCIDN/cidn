@@ -49,6 +49,13 @@ func referenceAggregate(name string, members []*Entry) *Entry {
 		agg.SucceededChunks += e.SucceededChunks
 		agg.FailedChunks += e.FailedChunks
 		idle += e.ChunksNumber - (e.PendingChunks + e.RunningChunks + e.SucceededChunks + e.FailedChunks)
+		if unfinished(e.Phase) {
+			if e.Total > 0 {
+				agg.Remaining += e.Total - e.Progress
+			} else {
+				agg.Unsized++
+			}
+		}
 	}
 	m := all
 	agg.Members = shown
@@ -126,7 +133,7 @@ func TestStoreIncrementalGroupsMatchReference(t *testing.T) {
 		if got == nil {
 			t.Fatalf("group %q missing", name)
 		}
-		want.Created, want.Updated, want.search = got.Created, got.Updated, got.search
+		want.Created, want.Active, want.Updated, want.search = got.Created, got.Active, got.Updated, got.search
 		if !sameContent(got, want) {
 			gj, _ := json.Marshal(got)
 			wj, _ := json.Marshal(want)
@@ -171,6 +178,48 @@ func TestStoreIncrementalGroupsMatchReference(t *testing.T) {
 	if len(s.groupSizes.counts) != len(groupSizes) {
 		t.Errorf("groupSizes = %v, want %v", s.groupSizes.counts, groupSizes)
 	}
+}
+
+// A group outlives its members: it reports the work left and its last activity.
+func TestGroupRemainingAndActivity(t *testing.T) {
+	s := NewStore()
+	member := func(i int, phase string, total, progress, created, completed int64) *Entry {
+		return &Entry{
+			ID: blobID(fmt.Sprint(i)), Kind: KindBlob, Name: fmt.Sprint(i), Group: "g", Phase: phase,
+			Total: total, Progress: progress, Created: created, Completed: completed,
+		}
+	}
+	check := func(step, phase string, remaining, unsized, active int64) {
+		t.Helper()
+		g := s.Get(groupID("g"))
+		if g.Phase != phase || g.Remaining != remaining || g.Unsized != unsized || g.Active != active {
+			t.Fatalf("%s: phase %s remaining %d unsized %d active %d, want %s %d %d %d",
+				step, g.Phase, g.Remaining, g.Unsized, g.Active, phase, remaining, unsized, active)
+		}
+	}
+
+	// A member that finished long ago leaves nothing to do.
+	s.Upsert(member(1, PhaseSucceeded, 1000, 1000, 100, 150))
+	check("finished", PhaseSucceeded, 0, 0, 150)
+
+	// New members arrive later: only they count as work left, one has no size yet.
+	s.Upsert(member(2, PhaseRunning, 400, 100, 2000, 0))
+	s.Upsert(member(3, PhasePending, 0, 0, 2010, 0))
+	check("new members", PhaseRunning, 300, 1, 2010)
+
+	s.Upsert(member(3, PhaseRunning, 500, 0, 2010, 0))
+	check("sized", PhaseRunning, 800, 0, 2010)
+
+	// What a failed member did not transfer is not work left.
+	s.Upsert(member(2, PhaseFailed, 400, 100, 2000, 2030))
+	check("one failed", PhaseRunning, 500, 0, 2030)
+
+	s.Upsert(member(3, PhaseSucceeded, 500, 500, 2010, 2040))
+	check("done", PhasePartial, 0, 0, 2040)
+
+	// Members leaving, e.g. released after their TTL, do not move the activity back.
+	s.Delete(blobID("3"))
+	check("released", PhasePartial, 0, 0, 2040)
 }
 
 func TestStoreSkipsNoopUpdates(t *testing.T) {

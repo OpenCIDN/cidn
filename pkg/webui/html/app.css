@@ -137,7 +137,8 @@ body[data-view="groups"] .item .kind,
 body:not([data-view="items"]) .only-items,
 body:not([data-view="groups"]) .only-groups,
 body:not([data-view="runners"]) .only-runners,
-body[data-view="runners"] .no-runners {
+body[data-view="runners"] .no-runners,
+body[data-view="groups"] .no-groups {
     display: none;
 }
 
@@ -1054,6 +1055,266 @@ main {
 
 .c-ok {
     color: var(--c-succeeded);
+}
+
+/* ---- Groups table ---- */
+/* Groups are listed as a table: one line each, the cells under the column headers.
+   The rules follow the view of the loaded list (data-list), so that the rows of the
+   previous view keep their look while another loads; the runners view has no list. */
+:root {
+    --group-cols: 1.25rem minmax(0, 1fr) 12rem 6.5rem 6.5rem 4.75rem 5rem 7rem;
+}
+
+.ghead {
+    display: none;
+}
+
+/* Table rows touch: no gap between them. */
+body[data-list="groups"] {
+    --row-h: 40px;
+    --row-gap: 0px;
+}
+
+body[data-list="groups"]:not([data-view="runners"]) .ghead,
+.grow {
+    display: grid;
+    grid-template-columns: var(--group-cols);
+    align-items: center;
+    column-gap: 0.75rem;
+    padding: 0 0.75rem;
+    white-space: nowrap;
+}
+
+/* The headers sit on the border of the filters, the rows start right below. */
+body[data-list="groups"]:not([data-view="runners"]) .filters {
+    padding-bottom: 0;
+}
+
+body[data-list="groups"]:not([data-view="runners"]) main {
+    padding-top: 0;
+}
+
+.ghead {
+    height: 2rem;
+    margin-top: 0.25rem;
+    font-size: 0.72rem;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--text-2);
+}
+
+.ghead > * {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.ghead button {
+    display: block;
+    width: 100%;
+    height: 100%;
+    min-width: 0;
+    border: 0;
+    padding: 0;
+    background: none;
+    font: inherit;
+    letter-spacing: inherit;
+    text-transform: inherit;
+    text-align: left;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    cursor: pointer;
+}
+
+.ghead button:hover,
+.ghead button.on {
+    color: var(--text);
+}
+
+.ghead button.on {
+    font-weight: 700;
+}
+
+.ghead button:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+}
+
+.ghead button[data-order="asc"]::after {
+    content: ' ▲';
+}
+
+.ghead button[data-order="desc"]::after {
+    content: ' ▼';
+}
+
+/* The status column is too narrow for an arrow: its icon lights up instead. */
+.ghead button[data-sort="status"]::after {
+    content: none;
+}
+
+.ghead .ico {
+    display: block;
+}
+
+.ghead button.on .ico {
+    --text-2: var(--accent);
+}
+
+.ghead .num,
+.grow .num {
+    text-align: right;
+}
+
+.item.grow {
+    height: var(--row-h);
+    flex-direction: row;
+    border-left: 0;
+    border-radius: 0;
+    box-shadow: none;
+    border-bottom: 1px solid var(--border);
+}
+
+.item.grow.sel {
+    outline-offset: -2px;
+}
+
+.grow .num,
+.g-members {
+    font-size: 0.85em;
+    color: var(--text-2);
+    font-variant-numeric: tabular-nums;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.grow .g-left {
+    color: var(--text);
+}
+
+/* A cell without a value shows a dash. */
+.grow .num:empty::after {
+    content: '—';
+    color: var(--text-2);
+}
+
+.grow .speed {
+    color: var(--c-speed);
+}
+
+.grow .eta {
+    color: var(--c-time);
+}
+
+.g-members {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+}
+
+/* A fixed width keeps the counts of all rows in line. */
+.g-members .bar {
+    flex: none;
+    width: 5rem;
+    min-width: 0;
+}
+
+/* Without the Sort select: the column headers sort. */
+@media (min-width: 861px) {
+    body[data-view="groups"] .sortbox {
+        display: none;
+    }
+}
+
+@media (max-width: 1000px) {
+    :root {
+        --group-cols: 1.25rem minmax(0, 1fr) 12rem 6.5rem 6.5rem 4.75rem 7rem;
+    }
+
+    .ghead .g-size,
+    .grow .g-size {
+        display: none;
+    }
+}
+
+/* Too narrow for columns: a group takes two lines and the Sort select replaces the headers. */
+@media (max-width: 860px) {
+    body[data-list="groups"] {
+        --row-h: 56px;
+    }
+
+    body[data-list="groups"]:not([data-view="runners"]) .ghead {
+        display: none;
+    }
+
+    body[data-list="groups"]:not([data-view="runners"]) .filters {
+        padding-bottom: 0.5rem;
+    }
+
+    .grow {
+        grid-template-columns: 1.25rem auto minmax(0, 1fr) auto;
+        grid-template-areas:
+            "ico name name active"
+            "ico members left speed";
+        align-content: center;
+        row-gap: 0.25rem;
+    }
+
+    .grow .ico {
+        grid-area: ico;
+    }
+
+    .grow .name {
+        grid-area: name;
+    }
+
+    .grow .g-active {
+        grid-area: active;
+    }
+
+    .grow .g-eta {
+        display: none;
+    }
+
+    .grow .g-members {
+        grid-area: members;
+    }
+
+    .grow .g-left {
+        grid-area: left;
+        text-align: left;
+    }
+
+    /* Without the column header the number needs its unit of meaning. */
+    .grow .g-left:not(:empty, .unknown)::after {
+        content: ' left';
+        color: var(--text-2);
+    }
+
+    .grow .g-left:empty::after,
+    .grow .g-speed:empty::after {
+        content: none;
+    }
+
+    .grow .g-speed {
+        grid-area: speed;
+    }
+
+    .g-members .bar {
+        width: 4rem;
+    }
+}
+
+@media (max-width: 480px) {
+    .g-members .bar {
+        width: 3rem;
+    }
+
+    /* No room for the count of failed members: the bar shows them in red. */
+    .g-members .c-fail {
+        display: none;
+    }
 }
 
 /* ---- Drawer ---- */
