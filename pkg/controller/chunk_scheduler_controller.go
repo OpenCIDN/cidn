@@ -942,10 +942,15 @@ type route struct {
 // older than starvationAge stays in the priority lane too, so it is still
 // ordered by priority.
 //
-// A pass takes chunks from the queue only until the slots are full, and skips a
-// chunk that cannot go anywhere cheaply: the checks that need no runner come
-// first, and once a route found no runner, the chunks on the same route are
-// skipped without asking the runners again; within a pass slots only fill up.
+// A pass takes chunks from the queue only while a slot is free for a kind of
+// chunk the queue still has, and skips a chunk that cannot go anywhere cheaply:
+// the checks that need no runner come first, and once a route found no runner,
+// the chunks on the same route are skipped without asking the runners again;
+// within a pass slots only fill up. For the same reason a kind of chunk with no
+// slot free when the pass starts does not go in the queue at all. Runners
+// usually have light slots free while all their others are taken, and the pass
+// would otherwise take every chunk with a destination out of the queue only to
+// skip it.
 // assumed is the chunks assigned already that the cache does not show so.
 // It returns what it left in the queue though slots were free.
 func (c *ChunkSchedulerController) assign(ctx context.Context, slots []*runnerSlots, assumed map[string]struct{}, now time.Time) leftPending {
@@ -972,6 +977,25 @@ func (c *ChunkSchedulerController) assign(ctx context.Context, slots []*runnerSl
 		// The only free slots are those of runners at their bandwidth.
 		return leftPending{limited: limited}
 	}
+	// Only the kinds of chunk with a slot free go in the lanes. remHeavy and
+	// remLight count the chunks of each kind the priority lane has left.
+	var remHeavy, remLight int
+	kept := pending[:0]
+	for _, chunk := range pending {
+		if schedule.IsLight(chunk) {
+			if !openLight {
+				continue
+			}
+			remLight++
+		} else {
+			if !openHeavy {
+				continue
+			}
+			remHeavy++
+		}
+		kept = append(kept, chunk)
+	}
+	pending = kept
 	var overdue []*v1alpha1.Chunk
 	for _, chunk := range pending {
 		if now.Sub(schedule.QueueTime(chunk)) > starvationAge {
@@ -1000,7 +1024,12 @@ func (c *ChunkSchedulerController) assign(ctx context.Context, slots []*runnerSl
 	// left is why each chunk the pass looked at and did not assign was left,
 	// if not for want of a slot. By name: the two lanes may hand out a chunk twice.
 	left := map[string]leftChunk{}
-	for openHeavy || openLight {
+	// The pass ends once the priority lane has no chunk left of the kinds whose
+	// slots are still free. The starving lane holds only chunks the priority lane
+	// holds too, so every chunk of those kinds it may still hold was looked at
+	// already, and fits no better now: slots only fill up. Only a chunk whose
+	// predecessor was assigned since may fit now, and those wait in next.
+	for (openHeavy && remHeavy > 0) || (openLight && remLight > 0) || (len(next) > 0 && (openHeavy || openLight)) {
 		var chunk *v1alpha1.Chunk
 		fromStarved := false
 		if n := len(next); n > 0 {
@@ -1009,6 +1038,10 @@ func (c *ChunkSchedulerController) assign(ctx context.Context, slots []*runnerSl
 			chunk, fromStarved = starved.Next(), true
 		} else if chunk = queue.Next(); chunk == nil {
 			break
+		} else if schedule.IsLight(chunk) {
+			remLight--
+		} else {
+			remHeavy--
 		}
 		if _, ok := bound[chunk.Name]; ok {
 			// Taken in the other lane already.
