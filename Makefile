@@ -19,7 +19,7 @@ help:
 	@echo "CIDN Makefile targets:"
 	@echo "  make build              - Build all binaries"
 	@echo "  make test               - Run all tests (unit + integration)"
-	@echo "  make test-unit          - Run unit tests only"
+	@echo "  make test-unit          - Run go vet and the unit tests, with the race detector"
 	@echo "  make test-integration   - Run integration tests"
 	@echo "  make clean              - Clean build artifacts"
 	@echo "  make docker-up          - Start Docker Compose services"
@@ -40,7 +40,8 @@ test: test-unit test-integration
 # Run unit tests
 test-unit:
 	@echo "Running unit tests..."
-	go test -v -short ./...
+	go vet ./...
+	go test -v -race -short ./...
 
 # Run integration tests
 test-integration:
