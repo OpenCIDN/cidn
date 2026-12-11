@@ -73,6 +73,9 @@ func NewWebUICommand(ctx context.Context) *cobra.Command {
 			})
 			server := &http.Server{
 				Addr: fmt.Sprintf(":%d", flags.Port),
+				// Event streams stay open, so writes have no overall timeout; the
+				// handler bounds each of them instead.
+				ReadHeaderTimeout: 10 * time.Second,
 				// Event streams are compressed per client; the fastest level keeps that cheap.
 				Handler: handlers.CompressHandlerLevel(handler, gzip.BestSpeed),
 			}

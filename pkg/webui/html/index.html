@@ -54,7 +54,7 @@
             <button type="button" role="tab" data-view="runners" title="Runners: their state, load, throughput and hosts">Runners <span class="count"></span></button>
         </nav>
         <div class="summary" id="summary"></div>
-        <span class="conn" id="conn" data-state="connecting">connecting</span>
+        <span class="conn" id="conn" role="status" data-state="connecting">connecting</span>
     </header>
 
     <section class="filters" id="filters">
@@ -70,6 +70,7 @@
             </div>
             <div class="seg no-runners" id="phase-tabs" role="group" aria-label="Phase"
                 title="Click to show one phase, Ctrl/Shift+Click to add or remove phases; Running and Pending are shown by default">
+                <button type="button" data-phase="*" title="Show every phase">All <span class="count"></span></button>
                 <button type="button" data-phase="Running"><svg class="ico">
                         <use href="#icon-Running"></use>
                     </svg>Running <span class="count"></span></button>
@@ -171,13 +172,13 @@
         <div id="runner-empty" class="empty only-runners" hidden>No runner matches the current filters.</div>
     </main>
 
-    <aside id="drawer" class="drawer" hidden>
+    <aside id="drawer" class="drawer" aria-label="Details of the selected entry" hidden>
         <div class="drawer-head">
             <svg class="ico-lg" id="d-icon">
                 <use href="#icon-Pending"></use>
             </svg>
             <h2 id="d-title"></h2>
-            <button type="button" class="icon-btn" id="d-close" title="Close (Esc)">✕</button>
+            <button type="button" class="icon-btn" id="d-close" title="Close (Esc)" aria-label="Close">✕</button>
         </div>
         <div class="drawer-body" id="d-body"></div>
     </aside>

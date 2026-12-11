@@ -31,10 +31,21 @@ const (
 	heartbeatInterval = 15 * time.Second
 )
 
+// writeTimeout is how long a write to a client may take. A client that stopped reading
+// without closing its connection would otherwise hold its stream, its subscription and
+// with them the informers for as long as the connection stays up.
+var writeTimeout = 30 * time.Second
+
+// waitingInterval is how often a client is told that the server still waits for the
+// API server to list what it stores, which takes a while with much of it and for ever
+// while the API server cannot be reached.
+var waitingInterval = 3 * time.Second
+
 // sseWriter writes Server-Sent Events into a buffered writer.
 type sseWriter struct {
 	w       *bufio.Writer
 	flusher http.Flusher
+	rc      *http.ResponseController
 }
 
 func (s *sseWriter) event(name string, data []byte) {
@@ -59,7 +70,14 @@ func (s *sseWriter) array(name string, items [][]byte) {
 	s.w.WriteString("]\n\n")
 }
 
+// flush sends what was written since the last one. With nothing written it does
+// nothing, so that a batch holding nothing for this client costs no empty frame.
 func (s *sseWriter) flush() error {
+	if s.w.Buffered() == 0 {
+		return nil
+	}
+	// Not every ResponseWriter takes a deadline; one that does not is written to as before.
+	_ = s.rc.SetWriteDeadline(time.Now().Add(writeTimeout))
 	if err := s.w.Flush(); err != nil {
 		return err
 	}
@@ -73,8 +91,9 @@ type facetsEvent struct {
 	Counts map[string]int `json:"counts"`
 	// Matched is the number of entries matching the filter.
 	Matched int `json:"matched"`
-	// Global holds the facets of all entries.
-	Global json.RawMessage `json:"global"`
+	// Global holds the facets of all entries. It is left out when they did not
+	// change since the last event that had them.
+	Global json.RawMessage `json:"global,omitempty"`
 }
 
 func (s *sseWriter) facets(sub *subscriber, global []byte) {
@@ -93,11 +112,14 @@ func (s *sseWriter) facets(sub *subscriber, global []byte) {
 // serveEvents streams the entries matching the filter in the query:
 //
 //	HELLO     sent first; the client must drop what it holds
+//	WAITING   sent every few seconds for as long as the server waits for the API server
+//	          before it has a snapshot
 //	SNAPSHOT  JSON array of entries, possibly split over several events
 //	READY     the snapshot is complete
 //	UPSERT    JSON array of entries added or changed
 //	REMOVE    JSON array of ids that were deleted or no longer match
-//	FACETS    counts for the filter bar
+//	FACETS    counts for the filter bar; the global facets only when they changed
+//	SUMMARY   the runner summary of the global facets, when only it changed
 //	RUNNERS   JSON array of every runner, sent with view=runners instead of entries:
 //	          before READY, then whenever a runner changed
 //	RESET     the client fell behind; the stream ends and it should reconnect
@@ -116,18 +138,29 @@ func (h *hub) serveEvents(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Accel-Buffering", "no")
-	out := &sseWriter{w: bufio.NewWriterSize(w, 32*1024), flusher: flusher}
+	out := &sseWriter{w: bufio.NewWriterSize(w, 32*1024), flusher: flusher, rc: http.NewResponseController(w)}
 	out.w.WriteString("retry: 3000\n\n")
 	out.event("HELLO", []byte(`{}`))
 	if out.flush() != nil {
 		return
 	}
 
-	select {
-	case <-run.synced:
-	case <-ctx.Done():
-		return
+	waiting := time.NewTicker(waitingInterval)
+	defer waiting.Stop()
+	for synced := false; !synced; {
+		select {
+		case <-run.synced:
+			synced = true
+		case <-ctx.Done():
+			return
+		case <-waiting.C:
+			out.event("WAITING", []byte(`{}`))
+			if out.flush() != nil {
+				return
+			}
+		}
 	}
+	waiting.Stop()
 
 	sub, entries, global := run.store.Subscribe(filter)
 	defer run.store.Unsubscribe(sub)
@@ -157,6 +190,7 @@ func (h *hub) serveEvents(w http.ResponseWriter, r *http.Request) {
 	defer heartbeat.Stop()
 	lastMatched := sub.matched()
 	lastCounts := sub.counts
+	global = nil // sent; from here on only when it changes
 	for {
 		select {
 		case <-ctx.Done():
@@ -179,13 +213,13 @@ func (h *hub) serveEvents(w http.ResponseWriter, r *http.Request) {
 			if filter.Runners && b.runners != nil {
 				out.event("RUNNERS", b.runners)
 			}
-			if b.facets != nil {
-				global = b.facets
-			}
 			if b.facets != nil || sub.counts != lastCounts || sub.matched() != lastMatched {
-				out.facets(sub, global)
+				out.facets(sub, b.facets)
 				lastCounts = sub.counts
 				lastMatched = sub.matched()
+			}
+			if b.summary != nil {
+				out.event("SUMMARY", b.summary)
 			}
 		}
 		if out.flush() != nil {
@@ -194,7 +228,15 @@ func (h *hub) serveEvents(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// serveGroup returns the members of the group named by the name parameter as a JSON array.
+const (
+	// defaultGroupMembers is how many members of each phase a group is listed with.
+	defaultGroupMembers = 200
+	// maxGroupMembers bounds what a client may ask for instead.
+	maxGroupMembers = 5000
+)
+
+// serveGroup returns the members of the group named by the name parameter, at most
+// limit of each phase (see GroupMemberList).
 func (h *hub) serveGroup(w http.ResponseWriter, r *http.Request) {
 	run := h.acquire()
 	defer h.release()
@@ -203,10 +245,11 @@ func (h *hub) serveGroup(w http.ResponseWriter, r *http.Request) {
 	case <-r.Context().Done():
 		return
 	}
-	members := run.store.GroupMembers(r.URL.Query().Get("name"))
-	if members == nil {
-		members = []*Entry{}
+	limit := defaultGroupMembers
+	if n, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil && n > 0 {
+		limit = min(n, maxGroupMembers)
 	}
+	members := run.store.GroupMembers(r.URL.Query().Get("name"), limit)
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-cache")
 	_ = json.NewEncoder(w).Encode(members)

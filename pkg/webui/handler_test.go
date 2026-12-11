@@ -20,6 +20,8 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -31,6 +33,8 @@ import (
 	"github.com/OpenCIDN/cidn/pkg/clientset/versioned/fake"
 	"github.com/OpenCIDN/cidn/pkg/controller"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 func testBlob(name, display, group string, phase v1alpha1.BlobPhase) *v1alpha1.Blob {
@@ -165,10 +169,10 @@ func TestEventsEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var members []Entry
+	var members GroupMemberList
 	_ = json.NewDecoder(gr.Body).Decode(&members)
 	gr.Body.Close()
-	if len(members) != 2 || members[0].Name != "image-a" {
+	if members.Total != 2 || len(members.Members) != 2 || members.Members[0].Name != "image-a" || members.Counts[PhaseSucceeded] != 2 {
 		t.Fatalf("members = %+v", members)
 	}
 
@@ -305,6 +309,31 @@ func TestRunnersView(t *testing.T) {
 	if len(runners) != 1 || !runners[0].Unschedulable {
 		t.Fatalf("runners = %+v", runners)
 	}
+
+	// What the runner transfers changes the summary, which is sent without the facets.
+	runner.Status.Throughput.Ingress = 2048
+	if _, err := client.TaskV1alpha1().Runners().Update(ctx, runner, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	timeout := time.After(5 * time.Second)
+	for {
+		select {
+		case ev := <-events:
+			if ev.name == "FACETS" && strings.Contains(ev.data, `"global"`) {
+				t.Fatalf("global facets sent again for a change of the summary: %s", ev.data)
+			}
+			if ev.name != "SUMMARY" {
+				continue
+			}
+			var sum RunnerSummary
+			if err := json.Unmarshal([]byte(ev.data), &sum); err != nil || sum.Total != 1 || sum.Speed != 2048 {
+				t.Fatalf("summary = %s (%v)", ev.data, err)
+			}
+			return
+		case <-timeout:
+			t.Fatal("timeout waiting for SUMMARY")
+		}
+	}
 }
 
 func TestSourceHost(t *testing.T) {
@@ -355,11 +384,11 @@ func TestGroupNameWithSlashes(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer resp.Body.Close()
-	var members []Entry
+	var members GroupMemberList
 	if err := json.NewDecoder(resp.Body).Decode(&members); err != nil {
 		t.Fatal(err)
 	}
-	if len(members) != 1 || members[0].ID != "blob:a" {
+	if len(members.Members) != 1 || members.Members[0].ID != "blob:a" {
 		t.Fatalf("members = %+v", members)
 	}
 }
@@ -418,5 +447,164 @@ func TestEntryByID(t *testing.T) {
 	defer missing.Body.Close()
 	if missing.StatusCode != http.StatusNotFound {
 		t.Fatalf("status = %d, want 404", missing.StatusCode)
+	}
+}
+
+// A client that stops reading and keeps its connection open is given up on after
+// writeTimeout: its stream ends and, as the last one, lets the informers stop.
+func TestStalledClientIsDropped(t *testing.T) {
+	defer func(d time.Duration) { writeTimeout = d }(writeTimeout)
+	writeTimeout = 200 * time.Millisecond
+
+	// More than the socket buffers of the connection hold.
+	pad := strings.Repeat("x", 2000)
+	client := fake.NewSimpleClientset()
+	for i := range 20000 {
+		blob := testBlob(fmt.Sprintf("b%d", i), fmt.Sprintf("image-%d-%s", i, pad), "", v1alpha1.BlobPhaseRunning)
+		if err := client.Tracker().Add(blob); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h := newHub(client, Options{UpdateInterval: 20 * time.Millisecond, IdleTimeout: 0})
+	srv := httptest.NewServer(h.handler())
+	defer srv.Close()
+
+	conn, err := net.Dial("tcp", srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.(*net.TCPConn).SetReadBuffer(4096)
+	if _, err := fmt.Fprintf(conn, "GET /api/events HTTP/1.1\r\nHost: x\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	// The response is never read.
+
+	started := false
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		h.mu.Lock()
+		refs, running := h.refs, h.run != nil
+		h.mu.Unlock()
+		started = started || refs > 0
+		if started && refs == 0 && !running {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("stalled client still served: started = %v, refs = %d, informers running = %v", started, refs, running)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// A group is listed with a bounded number of members of each phase and the count of
+// them all; the limit parameter asks for another bound.
+func TestGroupMembersAreLimited(t *testing.T) {
+	client := fake.NewSimpleClientset()
+	for i := range defaultGroupMembers + 50 {
+		if err := client.Tracker().Add(testBlob(fmt.Sprintf("ok-%04d", i), fmt.Sprintf("ok-%04d", i), "g", v1alpha1.BlobPhaseSucceeded)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range 3 {
+		if err := client.Tracker().Add(testBlob(fmt.Sprintf("bad-%d", i), fmt.Sprintf("bad-%d", i), "g", v1alpha1.BlobPhaseFailed)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h := newHub(client, Options{UpdateInterval: 20 * time.Millisecond, IdleTimeout: 0})
+	srv := httptest.NewServer(h.handler())
+	defer srv.Close()
+
+	get := func(query string) GroupMemberList {
+		t.Helper()
+		resp, err := http.Get(srv.URL + "/api/group?name=g" + query)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var list GroupMemberList
+		if err := json.NewDecoder(resp.Body).Decode(&list); err != nil {
+			t.Fatal(err)
+		}
+		return list
+	}
+
+	list := get("")
+	if list.Total != defaultGroupMembers+53 || list.Counts[PhaseSucceeded] != defaultGroupMembers+50 || list.Counts[PhaseFailed] != 3 {
+		t.Fatalf("total = %d, counts = %v", list.Total, list.Counts)
+	}
+	// The failed members come first, all of them; the succeeded ones are cut short.
+	if len(list.Members) != defaultGroupMembers+3 || list.Members[0].Name != "bad-0" || list.Members[3].Name != "ok-0000" {
+		t.Fatalf("%d members, first %q, fourth %q", len(list.Members), list.Members[0].Name, list.Members[3].Name)
+	}
+	if list := get("&limit=2"); len(list.Members) != 4 || list.Total != defaultGroupMembers+53 {
+		t.Fatalf("limit=2: %d members of %d", len(list.Members), list.Total)
+	}
+	if list := get("&limit=100000"); len(list.Members) != defaultGroupMembers+53 {
+		t.Fatalf("limit=100000: %d members", len(list.Members))
+	}
+
+	// A group nobody is in lists nothing.
+	resp, err := http.Get(srv.URL + "/api/group?name=none")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var none map[string]json.RawMessage
+	if err := json.NewDecoder(resp.Body).Decode(&none); err != nil || string(none["members"]) != "[]" || string(none["total"]) != "0" {
+		t.Fatalf("no such group = %v (%v)", none, err)
+	}
+}
+
+// While the API server does not answer, the client is told that the server waits for
+// it, instead of being left without a word.
+func TestWaitingForAPIServer(t *testing.T) {
+	defer func(d time.Duration) { waitingInterval = d }(waitingInterval)
+	waitingInterval = 20 * time.Millisecond
+
+	client := fake.NewSimpleClientset(testBlob("a", "image-a", "", v1alpha1.BlobPhaseRunning))
+	release := make(chan struct{})
+	client.PrependReactor("list", "blobs", func(k8stesting.Action) (bool, runtime.Object, error) {
+		<-release
+		return false, nil, nil
+	})
+	h := newHub(client, Options{UpdateInterval: 20 * time.Millisecond, IdleTimeout: 0})
+	srv := httptest.NewServer(h.handler())
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/api/events", nil)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	events := make(chan sseEvent, 64)
+	go readEvents(t, bufio.NewScanner(resp.Body), events)
+
+	if ev := <-events; ev.name != "HELLO" {
+		t.Fatalf("first event = %+v, want HELLO", ev)
+	}
+	for range 2 {
+		if ev := <-events; ev.name != "WAITING" {
+			t.Fatalf("event while the API server does not answer = %+v, want WAITING", ev)
+		}
+	}
+	close(release)
+	if ev := next(t, events, "READY"); ev.data != "1" {
+		t.Fatalf("READY = %q, want 1 entry", ev.data)
+	}
+	// With the snapshot sent, the server waits no more.
+	timeout := time.After(100 * time.Millisecond)
+	for {
+		select {
+		case ev := <-events:
+			if ev.name == "WAITING" {
+				t.Fatal("WAITING after READY")
+			}
+		case <-timeout:
+			return
+		}
 	}
 }
