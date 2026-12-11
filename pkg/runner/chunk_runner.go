@@ -974,14 +974,17 @@ func (r *ChunkRunner) process(continues <-chan struct{}, chunk *v1alpha1.Chunk) 
 	}
 
 	f, err := os.CreateTemp("", "cidn-chunk-")
-	if err == nil {
-		defer func() {
-			f.Close()
-			os.Remove(f.Name())
-		}()
+	if err != nil {
+		// Another runner may have room for it.
+		s.handleProcessErrorAndRetryable("TempFileError", fmt.Errorf("failed to create the file that holds the chunk: %w", err))
+		return
 	}
+	defer func() {
+		f.Close()
+		os.Remove(f.Name())
+	}()
 
-	swmr := ioswmr.NewSWMR(f)
+	swmr := ioswmr.NewSWMR(chunkBuffer{f})
 
 	g, gctx := errgroup.WithContext(ctx)
 	// An upload that fails for good also ends a read the source holds up.
@@ -1093,6 +1096,23 @@ func (r *ChunkRunner) process(continues <-chan struct{}, chunk *v1alpha1.Chunk) 
 	}
 
 	r.handleSha256AndFinalize(continues, chunk, s, swmr, etags, truncated)
+}
+
+// chunkBuffer is the file that holds a chunk between its download and its uploads.
+// It keeps ioswmr from taking the file as an *os.File, which it syncs to disk
+// after every write, once for every 32KiB downloaded: the file is read back
+// through the same descriptor and removed when the chunk is done, so nothing of
+// it has to outlast the runner.
+type chunkBuffer struct {
+	f *os.File
+}
+
+func (b chunkBuffer) Write(p []byte) (int, error) {
+	return b.f.Write(p)
+}
+
+func (b chunkBuffer) ReadAt(p []byte, off int64) (int, error) {
+	return b.f.ReadAt(p, off)
 }
 
 func (r *ChunkRunner) startProgressUpdater(ctx context.Context, cancel func(), s *state, gsr **readCount, gdrs *[]*swmrCount) func() {
