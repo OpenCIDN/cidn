@@ -291,6 +291,20 @@ func IsDownloading(chunk *v1alpha1.Chunk) bool {
 	return chunk.Spec.Total <= 0 || chunk.Status.SourceProgress < chunk.Spec.Total
 }
 
+// TakesBandwidth reports whether a chunk assigned to a runner takes the runner's
+// download bandwidth: it has a destination, and the runner is about to read its
+// source, or reads it.
+func TakesBandwidth(chunk *v1alpha1.Chunk) bool {
+	if IsLight(chunk) {
+		return false
+	}
+	switch chunk.Status.Phase {
+	case v1alpha1.ChunkPhasePending, v1alpha1.ChunkPhaseUnknown:
+		return true
+	}
+	return IsDownloading(chunk)
+}
+
 // URLHost returns the host of a URL, or "" if it has none.
 func URLHost(rawURL string) string {
 	u, err := url.Parse(rawURL)
