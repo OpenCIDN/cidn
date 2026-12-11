@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/OpenCIDN/cidn/pkg/apis/task/v1alpha1"
+	"github.com/OpenCIDN/cidn/pkg/clientset/versioned/fake"
 	"github.com/OpenCIDN/cidn/pkg/internal/schedule"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -350,5 +351,215 @@ func TestSchedulerGivesTransfersToTheLeastLoadedRunner(t *testing.T) {
 	}
 	if got := getChunk(t, client, "hub-4").Status.HandlerName; got != "busy" {
 		t.Errorf("hub-4 assigned to %q, want busy: both hold 6 of 8 by then, and busy is faster", got)
+	}
+}
+
+// cappedRunnerWithQueue makes a scheduler with a runner of 8 slots and a bandwidth
+// of 1000/s, measured at 600/s for one chunk from hub.example, and 8 chunks from
+// hub.example queued: 600 and then 300, as the second shares the runner's 600 with
+// the first, fill 0.9 of the bandwidth with the second chunk.
+func cappedRunnerWithQueue(t *testing.T, runner *v1alpha1.Runner, objects ...runtime.Object) (*ChunkSchedulerController, *fake.Clientset) {
+	t.Helper()
+	runner.Status.Capacity[v1alpha1.RunnerCapacityBandwidth] = 1000
+	objects = append(objects, runner)
+	for i := 0; i < 8; i++ {
+		objects = append(objects, withSource(newTestPendingChunk(fmt.Sprintf("hub-%d", i), 0, false), "https://hub.example/"+strconv.Itoa(i)))
+	}
+	return newTestScheduler(t, objects...)
+}
+
+// showInCache puts the chunks as the apiserver holds them into the scheduler's
+// cache, as its informer would, changed by update if not nil.
+func showInCache(t *testing.T, c *ChunkSchedulerController, client *fake.Clientset, update func(*v1alpha1.Chunk), names ...string) {
+	t.Helper()
+	for _, name := range names {
+		chunk := getChunk(t, client, name)
+		if update != nil {
+			update(chunk)
+		}
+		if err := c.chunkInformer.Informer().GetIndexer().Update(chunk); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// assignedHub returns the names of the chunks from hub.example assigned to the runner.
+func assignedHub(t *testing.T, client *fake.Clientset, runner string) []string {
+	t.Helper()
+	var names []string
+	for i := 0; i < 8; i++ {
+		name := fmt.Sprintf("hub-%d", i)
+		if getChunk(t, client, name).Status.HandlerName == runner {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+func hubChunks() []string {
+	names := make([]string, 8)
+	for i := range names {
+		names[i] = fmt.Sprintf("hub-%d", i)
+	}
+	return names
+}
+
+// The chunks a pass gave a runner count against its bandwidth in the passes that
+// follow, before its heartbeat shows them: passes come every few milliseconds,
+// heartbeats every few seconds.
+func TestSchedulerKeepsARunnerAtItsBandwidthAcrossPasses(t *testing.T) {
+	c, client := cappedRunnerWithQueue(t, newTestRunnerObject("capped", 8, 0, 0))
+	measure(c, "capped", "hub.example", 600)
+	for pass := 1; pass <= 4; pass++ {
+		syncReconcile(c)
+		showInCache(t, c, client, nil, hubChunks()...)
+		if got := assignedHub(t, client, "capped"); len(got) != 2 {
+			t.Fatalf("pass %d: assigned %v, want 2 chunks: they fill the 1000/s bandwidth", pass, got)
+		}
+	}
+}
+
+func TestSchedulerCountsAssumedTransfersAgainstABandwidth(t *testing.T) {
+	c, client := cappedRunnerWithQueue(t, newTestRunnerObject("capped", 8, 0, 0))
+	measure(c, "capped", "hub.example", 600)
+	for pass := 1; pass <= 4; pass++ {
+		// The cache does not show the assignments: they are only assumed.
+		syncReconcile(c)
+		if got := assignedHub(t, client, "capped"); len(got) != 2 {
+			t.Fatalf("pass %d: assigned %v, want 2 chunks: they fill the 1000/s bandwidth", pass, got)
+		}
+	}
+}
+
+// Chunks that started count against the bandwidth until the heartbeat shows what
+// they get, and the speed the last heartbeat reported is not shared by them.
+func TestSchedulerCountsStartedTransfersAgainstABandwidthBeforeTheHeartbeatShowsThem(t *testing.T) {
+	runner := newTestRunnerObject("capped", 8, 0, 0)
+	// The last heartbeat, while one chunk downloaded.
+	runner.Status.Throughput.Ingress = 600
+	runner.Status.Hosts = []v1alpha1.RunnerHostStatus{{Host: "hub.example", Direction: v1alpha1.RunnerHostSource, Throughput: 600}}
+	c, client := cappedRunnerWithQueue(t, runner,
+		withHandler(withSource(newTestPendingChunk("held", 0, false), "https://hub.example/held"), "capped", v1alpha1.ChunkPhaseRunning),
+	)
+	for pass := 1; pass <= 4; pass++ {
+		syncReconcile(c)
+		showInCache(t, c, client, func(chunk *v1alpha1.Chunk) {
+			if chunk.Status.HandlerName != "" {
+				chunk.Status.Phase = v1alpha1.ChunkPhaseRunning
+			}
+		}, hubChunks()...)
+		if got := assignedHub(t, client, "capped"); len(got) != 1 {
+			t.Fatalf("pass %d: assigned %v, want 1 chunk: 600/s and 300/s fill the 1000/s bandwidth", pass, got)
+		}
+	}
+
+	// The next heartbeat says what the two chunks get together. Still full.
+	runner = getRunner(t, client, "capped")
+	runner.Status.HeartbeatTime = metav1.NewTime(schedulerTestNow.Add(10 * time.Second))
+	runner.Status.Throughput.Ingress = 900
+	runner.Status.Hosts[0].Throughput = 900
+	if err := c.runnerInformer.Informer().GetIndexer().Update(runner); err != nil {
+		t.Fatal(err)
+	}
+	syncReconcile(c)
+	if got := assignedHub(t, client, "capped"); len(got) != 1 {
+		t.Fatalf("after the heartbeat: assigned %v, want 1 chunk: the two get 900/s", got)
+	}
+}
+
+// A runner that reported no speed with the host is expected to get what the
+// others get on average, in the passes that follow too.
+func TestSchedulerCountsTransfersOfAHostNewToARunnerAgainstItsBandwidth(t *testing.T) {
+	c, client := cappedRunnerWithQueue(t, newTestRunnerObject("capped", 8, 0, 0),
+		// Measured with the host, and with no slot to take more.
+		newTestRunnerObject("full", 1, 0, 0),
+		withHandler(withSource(newTestPendingChunk("held", 0, false), "https://hub.example/held"), "full", v1alpha1.ChunkPhaseRunning),
+	)
+	measure(c, "full", "hub.example", 600)
+	for pass := 1; pass <= 4; pass++ {
+		syncReconcile(c)
+		showInCache(t, c, client, nil, hubChunks()...)
+		if got := assignedHub(t, client, "capped"); len(got) != 2 {
+			t.Fatalf("pass %d: assigned %v, want 2 chunks: they are expected to fill the 1000/s bandwidth", pass, got)
+		}
+	}
+}
+
+// The chunks count against the bandwidth by what the runner reports they get: a
+// heartbeat saying they get less than expected lets more in, and a chunk done
+// downloading takes no bandwidth.
+func TestSchedulerFillsTheBandwidthTheTransfersLeave(t *testing.T) {
+	c, client := cappedRunnerWithQueue(t, newTestRunnerObject("capped", 8, 0, 0))
+	measure(c, "capped", "hub.example", 600)
+	syncReconcile(c)
+	assigned := assignedHub(t, client, "capped")
+	if len(assigned) != 2 {
+		t.Fatalf("assigned %v, want 2 chunks", assigned)
+	}
+	showInCache(t, c, client, func(chunk *v1alpha1.Chunk) {
+		if chunk.Status.HandlerName != "" {
+			chunk.Status.Phase = v1alpha1.ChunkPhaseRunning
+			chunk.Spec.Total = 100
+		}
+	}, hubChunks()...)
+
+	// The two get 100/s each, which leaves most of the bandwidth free.
+	runner := getRunner(t, client, "capped")
+	runner.Status.HeartbeatTime = metav1.NewTime(schedulerTestNow.Add(10 * time.Second))
+	runner.Status.Throughput.Ingress = 200
+	runner.Status.Hosts = []v1alpha1.RunnerHostStatus{{Host: "hub.example", Direction: v1alpha1.RunnerHostSource, Throughput: 200}}
+	if err := c.runnerInformer.Informer().GetIndexer().Update(runner); err != nil {
+		t.Fatal(err)
+	}
+	syncReconcile(c)
+	if got := assignedHub(t, client, "capped"); len(got) <= 2 {
+		t.Fatalf("assigned %v, want more than 2 chunks: the two leave most of the bandwidth free", got)
+	}
+
+	// Both done downloading, their uploads take no download bandwidth.
+	c2, client2 := cappedRunnerWithQueue(t, newTestRunnerObject("capped", 8, 0, 0))
+	measure(c2, "capped", "hub.example", 600)
+	syncReconcile(c2)
+	showInCache(t, c2, client2, func(chunk *v1alpha1.Chunk) {
+		if chunk.Status.HandlerName != "" {
+			chunk.Status.Phase = v1alpha1.ChunkPhaseRunning
+			chunk.Spec.Total = 100
+			chunk.Status.SourceProgress = 100
+		}
+	}, hubChunks()...)
+	syncReconcile(c2)
+	if got := assignedHub(t, client2, "capped"); len(got) != 4 {
+		t.Fatalf("assigned %v, want 4 chunks: two more in place of those done downloading", got)
+	}
+}
+
+// A heartbeat gives one speed per host: the chunks that start before the next do
+// not share it.
+func TestRunnerStatsTakesOneSpeedPerHeartbeat(t *testing.T) {
+	s := newRunnerStats()
+	runner := newTestRunnerObject("r1", 4, 0, 0)
+	runner.Status.Hosts = []v1alpha1.RunnerHostStatus{{Host: "hub.example", Direction: v1alpha1.RunnerHostSource, Throughput: 600}}
+	s.report(runner, map[string]int{"hub.example": 1}, schedulerTestNow)
+	s.report(runner, map[string]int{"hub.example": 3}, schedulerTestNow.Add(time.Second))
+	if got, m, _ := s.perChunk("r1", "hub.example", schedulerTestNow); got != 600 || m != 1 {
+		t.Errorf("per chunk = %v over %d, want 600 over 1, as the heartbeat measured it", got, m)
+	}
+
+	runner.Status.HeartbeatTime = metav1.NewTime(schedulerTestNow.Add(10 * time.Second))
+	runner.Status.Hosts[0].Throughput = 900
+	s.report(runner, map[string]int{"hub.example": 3}, schedulerTestNow.Add(10*time.Second))
+	if got, m, _ := s.perChunk("r1", "hub.example", schedulerTestNow); got != 300 || m != 3 {
+		t.Errorf("per chunk = %v over %d, want 300 over 3, from the next heartbeat", got, m)
+	}
+
+	// What the chunks were expected to get when assigned one after the other.
+	if got := s.expected("r1", "hub.example", 4, 0, schedulerTestNow); got != 300+300+300+225 {
+		t.Errorf("expected = %v, want 1125", got)
+	}
+	if got := s.expected("r1", "other.example", 2, 100, schedulerTestNow); got != 100+50 {
+		t.Errorf("expected = %v, want 150 from the prior", got)
+	}
+	if got := s.expected("r1", "other.example", 2, 0, schedulerTestNow); got != 0 {
+		t.Errorf("expected = %v, want 0 with nothing known of the host", got)
 	}
 }

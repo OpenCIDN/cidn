@@ -523,19 +523,33 @@ type runnerSlots struct {
 	saturated bool
 	// bandwidth is the runner's bandwidth capacity, 0 if unknown, and ingress
 	// its download speed plus what the chunks assigned in this pass should add.
+	// The download speed is the more of what the runner reported in its last
+	// heartbeat and what the chunks it downloads, or is about to, should get:
+	// the heartbeat shows the chunks assigned in earlier passes only once they
+	// have run for a while.
 	bandwidth float64
 	ingress   float64
 	// load is the number of chunks with a destination it holds, by source host.
 	load map[string]int
+	// fetching is the number of those it downloads, or is about to, by source
+	// host: those of load that take its bandwidth.
+	fetching map[string]int
+}
+
+// setIngress sets the runner's download speed, and whether that fills its bandwidth.
+func (s *runnerSlots) setIngress(ingress float64) {
+	s.ingress = ingress
+	s.saturated = s.ingress >= bandwidthSaturation*s.bandwidth
 }
 
 // addLoad counts a chunk with a destination assigned to the runner, expected to
 // download at speed, and marks the runner saturated once that fills its bandwidth.
+// The next pass counts the chunk among those the runner is about to download.
 func (s *runnerSlots) addLoad(host string, speed float64) {
 	s.load[host]++
+	s.fetching[host]++
 	if s.bandwidth > 0 {
-		s.ingress += speed
-		s.saturated = s.ingress >= bandwidthSaturation*s.bandwidth
+		s.setIngress(s.ingress + speed)
 	}
 }
 
@@ -594,11 +608,13 @@ func (c *ChunkSchedulerController) reconcile(ctx context.Context) {
 	}
 	c.takeBackStale(now)
 	c.forgetAssignments()
+	// Taken once every runner reported its hosts in this pass.
+	priors := c.expectIngress(slots, now)
 	c.stats.expire(now)
 
 	var left leftPending
 	if len(slots) != 0 {
-		left = c.assign(ctx, slots, assumedNames, now)
+		left = c.assign(ctx, slots, assumedNames, priors, now)
 	}
 	c.reportLeft(left, now)
 }
@@ -673,7 +689,8 @@ func (c *ChunkSchedulerController) reportLeft(left leftPending, now time.Time) {
 
 // runnerSlots counts the runner's free slots, and queues taking back the chunks
 // assigned to it that it has not started for too long; they count as held until
-// the cache shows them taken back.
+// the cache shows them taken back. Its download speed is the one the runner
+// reported, until expectIngress counts what its chunks should get.
 // assumed is the chunks assigned to it that the cache does not show yet.
 func (c *ChunkSchedulerController) runnerSlots(runner *v1alpha1.Runner, now time.Time, assumed []*v1alpha1.Chunk) (*runnerSlots, error) {
 	chunksCap, lightCap, shared := schedule.Capacity(runner)
@@ -686,10 +703,10 @@ func (c *ChunkSchedulerController) runnerSlots(runner *v1alpha1.Runner, now time
 		shared:   shared,
 	}
 	s.load = map[string]int{}
+	s.fetching = map[string]int{}
 	if bandwidth := schedule.Bandwidth(runner); bandwidth > 0 {
 		s.bandwidth = float64(bandwidth)
-		s.ingress = float64(runner.Status.Throughput.Ingress)
-		s.saturated = s.ingress >= bandwidthSaturation*s.bandwidth
+		s.setIngress(float64(runner.Status.Throughput.Ingress))
 	}
 	chunks, err := chunksByIndex(c.chunkInformer.Informer().GetIndexer(), chunkByHandlerIndex, runner.Name)
 	if err != nil {
@@ -705,6 +722,9 @@ func (c *ChunkSchedulerController) runnerSlots(runner *v1alpha1.Runner, now time
 				s.load[schedule.SourceHost(chunk)]++
 			}
 		}
+		if schedule.TakesBandwidth(chunk) {
+			s.fetching[schedule.SourceHost(chunk)]++
+		}
 		if schedule.IsDownloading(chunk) {
 			if host := schedule.SourceHost(chunk); host != "" {
 				downloading[host]++
@@ -712,15 +732,48 @@ func (c *ChunkSchedulerController) runnerSlots(runner *v1alpha1.Runner, now time
 		}
 	}
 	// The chunks just assigned to the runner, which the cache does not show yet.
+	// The cache holds them unassigned, so the loop above did not count them.
 	for _, chunk := range assumed {
 		light := schedule.IsLight(chunk)
 		*s.free(light) -= 1
 		if !light {
 			s.load[schedule.SourceHost(chunk)]++
+			s.fetching[schedule.SourceHost(chunk)]++
 		}
 	}
 	c.stats.report(runner, downloading, now)
 	return s, nil
+}
+
+// expectIngress counts against the bandwidth of each runner that has one what the
+// chunks it downloads, or is about to, should get, where that is more than the
+// download speed it reported. A pass counts the speed each chunk it assigns
+// should get, and stops at the bandwidth; the next pass, a few milliseconds
+// later, would otherwise find the bandwidth free again and fill the runner's
+// other slots, as the runner's heartbeat, every few seconds and smoothed, shows
+// those chunks only once they have run for a while. Counted from the chunks the
+// runner holds, as the cache shows them, and from the assumed ones, the speed
+// needs nothing kept between passes, and holds after the controller restarts.
+// It returns what a runner that reported no speed with a host is expected to get
+// from it, by host, for the pass to count the chunks it assigns by; nil if no
+// runner has a bandwidth.
+func (c *ChunkSchedulerController) expectIngress(slots []*runnerSlots, now time.Time) (priors map[string]float64) {
+	for _, s := range slots {
+		if s.bandwidth <= 0 {
+			continue
+		}
+		if priors == nil {
+			priors = c.stats.priors(now)
+		}
+		var expected float64
+		for host, n := range s.fetching {
+			expected += c.stats.expected(s.name, host, n, priors[host], now)
+		}
+		if expected > s.ingress {
+			s.setIngress(expected)
+		}
+	}
+	return priors
 }
 
 // takeBackStale queues taking back the chunks assigned and not started for longer
@@ -946,9 +999,10 @@ type route struct {
 // chunk that cannot go anywhere cheaply: the checks that need no runner come
 // first, and once a route found no runner, the chunks on the same route are
 // skipped without asking the runners again; within a pass slots only fill up.
-// assumed is the chunks assigned already that the cache does not show so.
+// assumed is the chunks assigned already that the cache does not show so, and
+// priors what expectIngress returned.
 // It returns what it left in the queue though slots were free.
-func (c *ChunkSchedulerController) assign(ctx context.Context, slots []*runnerSlots, assumed map[string]struct{}, now time.Time) leftPending {
+func (c *ChunkSchedulerController) assign(ctx context.Context, slots []*runnerSlots, assumed map[string]struct{}, priors map[string]float64, now time.Time) leftPending {
 	openHeavy, openLight := openSlots(slots)
 	limited := 0
 	if !openHeavy && !openLight {
@@ -1087,7 +1141,8 @@ func (c *ChunkSchedulerController) assign(ctx context.Context, slots []*runnerSl
 				}
 			}
 		} else {
-			best, bestSpeed = c.pickBySpeed(leastLoaded(candidates), schedule.SourceHost(chunk), now)
+			host := schedule.SourceHost(chunk)
+			best, bestSpeed = c.pickBySpeed(leastLoaded(candidates), host, priors[host], now)
 		}
 
 		*best.free(light) -= 1
@@ -1241,8 +1296,14 @@ func leastLoaded(candidates []*runnerSlots) []*runnerSlots {
 // limits a connection or a runner is not known of it, so its chunks of the host
 // share that speed, which spreads them over such runners. Ties go to the runner
 // with the most free slots.
-// It returns the runner and the speed the chunk is expected to get.
-func (c *ChunkSchedulerController) pickBySpeed(candidates []*runnerSlots, host string, now time.Time) (*runnerSlots, float64) {
+// It returns the runner and the speed the chunk should add to its download, which
+// the pass counts against the runner's bandwidth: what it is expected to get as
+// the one after the chunks the runner downloads from the host, or is about to.
+// Those done downloading, which it is picked with, share no download with it.
+// Counted so, the speed adds up to what expectIngress counts for the chunks in
+// the next pass. A runner that reported no speed with the host counts prior, what
+// the runners that reported one get on average, the candidates or not.
+func (c *ChunkSchedulerController) pickBySpeed(candidates []*runnerSlots, host string, prior float64, now time.Time) (*runnerSlots, float64) {
 	perChunk := make([]float64, len(candidates))
 	sharedBy := make([]int, len(candidates))
 	var sum float64
@@ -1254,30 +1315,32 @@ func (c *ChunkSchedulerController) pickBySpeed(candidates []*runnerSlots, host s
 			known++
 		}
 	}
-	prior := 1.0
+	candidatesPrior := 1.0
 	if known > 0 {
-		prior = sum / float64(known)
+		candidatesPrior = sum / float64(known)
 	}
 
-	var best *runnerSlots
-	var bestScore, bestSpeed float64
+	var best int
+	var bestScore float64
 	for i, s := range candidates {
 		n := s.load[host]
 		var score float64
 		if speed := perChunk[i]; speed > 0 {
-			score = speed * min(1, float64(max(sharedBy[i], 1))/float64(n+1))
+			score = chunkSpeed(speed, sharedBy[i], n)
 		} else {
-			score = prior / float64(n+1)
+			score = chunkSpeed(candidatesPrior, 1, n)
 		}
-		if best == nil || score > bestScore || (score == bestScore && s.heavy > best.heavy) {
-			best, bestScore, bestSpeed = s, score, score
+		if i == 0 || score > bestScore || (score == bestScore && s.heavy > candidates[best].heavy) {
+			best, bestScore = i, score
 		}
 	}
-	if known == 0 {
-		// Nothing is known of the host: count no speed against bandwidth.
-		bestSpeed = 0
+	s := candidates[best]
+	if perChunk[best] > 0 {
+		return s, chunkSpeed(perChunk[best], sharedBy[best], s.fetching[host])
 	}
-	return best, bestSpeed
+	// The runner reported no speed with the host. Where no runner did, prior is
+	// 0, and no speed counts against its bandwidth.
+	return s, chunkSpeed(prior, 1, s.fetching[host])
 }
 
 func (c *ChunkSchedulerController) resetBearer(ctx context.Context, bearer *v1alpha1.Bearer) {
