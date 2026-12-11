@@ -66,8 +66,6 @@ var (
 	assignWriteTimeout = 30 * time.Second
 	// assignTimeout is how long a chunk stays assigned to a runner that does not start it.
 	assignTimeout = time.Minute
-	// runnerGCAfter is how long after its last heartbeat was seen a Runner object is deleted.
-	runnerGCAfter = 2 * time.Hour
 	// schedulerAssignConcurrency bounds the assignments written at once.
 	schedulerAssignConcurrency = 16
 	// assignRetryDelay is how long after an assignment failed to be written the
@@ -638,8 +636,8 @@ func (c *ChunkSchedulerController) reconcile(ctx context.Context) {
 			// A runner already Unknown is also timed by its own heartbeat, which
 			// may be off by its clock but not by hours: the time the scheduler saw
 			// it starts again with every restart of the controller manager.
-			gc := since > runnerGCAfter ||
-				(runner.Status.Phase == v1alpha1.RunnerPhaseUnknown && now.Sub(runner.Status.HeartbeatTime.Time) > runnerGCAfter)
+			gc := since > schedule.RunnerGCAfter ||
+				(runner.Status.Phase == v1alpha1.RunnerPhaseUnknown && now.Sub(runner.Status.HeartbeatTime.Time) > schedule.RunnerGCAfter)
 			runner := runner
 			c.tasks.add("release/"+runner.Name, func(ctx context.Context) {
 				c.releaseRunner(ctx, runner, gc)
@@ -984,7 +982,7 @@ func (c *ChunkSchedulerController) markUnknown(ctx context.Context, runner *v1al
 	klog.Infof("Marked runner %s unknown, last heartbeat at %s", runner.Name, runner.Status.HeartbeatTime)
 }
 
-// deleteRunner removes a runner gone for longer than runnerGCAfter.
+// deleteRunner removes a runner gone for longer than schedule.RunnerGCAfter.
 func (c *ChunkSchedulerController) deleteRunner(ctx context.Context, runner *v1alpha1.Runner) {
 	rv := runner.ResourceVersion
 	err := c.client.TaskV1alpha1().Runners().Delete(ctx, runner.Name, metav1.DeleteOptions{

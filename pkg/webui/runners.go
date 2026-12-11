@@ -184,10 +184,42 @@ func (s *Store) ObserveRunner(name string, runner *v1alpha1.Runner) {
 	defer s.mu.Unlock()
 	if runner == nil {
 		delete(s.reported, name)
+	} else if f := runnerFacetOf(runner); f.expired(s.now()) {
+		delete(s.reported, name)
 	} else {
-		s.reported[name] = runnerFacetOf(runner)
+		s.reported[name] = f
 	}
 	s.touchRunners()
+}
+
+// expired reports whether the runner is Unknown and silent for longer than
+// schedule.RunnerGCAfter: the controller deletes such a runner, and the WebUI
+// stops showing it even before the deletion reaches it, or if it never does.
+// It is timed by its last heartbeat, else by when it registered.
+func (f *RunnerFacet) expired(now time.Time) bool {
+	if f.Phase != string(v1alpha1.RunnerPhaseUnknown) {
+		return false
+	}
+	var last time.Time
+	switch {
+	case f.Heartbeat != 0:
+		last = time.UnixMilli(f.Heartbeat)
+	case f.Created != 0:
+		last = time.Unix(f.Created, 0)
+	default:
+		return false
+	}
+	return now.Sub(last) > schedule.RunnerGCAfter
+}
+
+// pruneRunners forgets the runners that expired. s.mu must be held.
+func (s *Store) pruneRunners(now time.Time) {
+	for name, f := range s.reported {
+		if f.expired(now) {
+			delete(s.reported, name)
+			s.touchRunners()
+		}
+	}
 }
 
 // touchRunners marks what clients are told of the runners as changed. s.mu must be held.
@@ -257,8 +289,10 @@ func (s *Store) runner(name string) *runnerStat {
 	return r
 }
 
-// tickRunners turns the bytes counted since the last tick into speeds. s.mu must be held.
+// tickRunners turns the bytes counted since the last tick into speeds, and forgets
+// the runners that expired. s.mu must be held.
 func (s *Store) tickRunners(now time.Time) {
+	s.pruneRunners(now)
 	elapsed := now.Sub(s.lastTick).Seconds()
 	s.lastTick = now
 	if elapsed <= 0 || len(s.runners) == 0 {

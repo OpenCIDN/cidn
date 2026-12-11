@@ -235,7 +235,7 @@ func TestSchedulerReleasesChunksOfARunnerThatStoppedReporting(t *testing.T) {
 	if got := getChunk(t, client, "done"); got.Status.HandlerName != "dead" || got.Status.Phase != v1alpha1.ChunkPhaseSucceeded {
 		t.Errorf("done: got handler %q phase %q, want untouched", got.Status.HandlerName, got.Status.Phase)
 	}
-	// Still within runnerGCAfter: the Runner object stays, marked Unknown.
+	// Still within schedule.RunnerGCAfter: the Runner object stays, marked Unknown.
 	runner := getRunner(t, client, "dead")
 	if runner.Status.Phase != v1alpha1.RunnerPhaseUnknown {
 		t.Errorf("phase = %q, want Unknown", runner.Status.Phase)

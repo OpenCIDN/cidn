@@ -236,6 +236,10 @@ func CheckPredecessor(chunk *v1alpha1.Chunk, chunkLister listers.ChunkLister) Pr
 // its heartbeat change.
 var RunnerTimeout = 40 * time.Second
 
+// RunnerGCAfter is how long after its last heartbeat a runner that stopped
+// reporting itself is deleted, and no longer shown.
+var RunnerGCAfter = 2 * time.Hour
+
 // MaxHeartbeatInterval is the longest a runner may wait between heartbeats: a
 // third of RunnerTimeout, so a runner missing one or two still counts as alive.
 func MaxHeartbeatInterval() time.Duration {

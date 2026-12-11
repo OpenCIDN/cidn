@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/OpenCIDN/cidn/pkg/apis/task/v1alpha1"
+	"github.com/OpenCIDN/cidn/pkg/internal/schedule"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -601,5 +602,51 @@ func TestGroupMembersLeaveOutParts(t *testing.T) {
 	list = s.GroupMembers("parts", 0)
 	if list.Total != 1 || len(list.Members) != 1 || list.Members[0].ID != "chunk:b-1" {
 		t.Fatalf("members of parts = %+v", list)
+	}
+}
+
+// A runner Unknown for longer than the controller keeps it is no longer shown,
+// whether it was Unknown for that long when it was seen or became so since.
+func TestUnknownRunnersExpire(t *testing.T) {
+	s := NewStore()
+	now := time.Unix(10_000, 0)
+	s.now = func() time.Time { return now }
+	s.lastTick = now
+
+	runner := func(name string, phase v1alpha1.RunnerPhase, silent time.Duration) *v1alpha1.Runner {
+		return &v1alpha1.Runner{
+			ObjectMeta: metav1.ObjectMeta{Name: name},
+			Status:     v1alpha1.RunnerStatus{Phase: phase, HeartbeatTime: metav1.NewTime(now.Add(-silent))},
+		}
+	}
+	gone := runner("gone", v1alpha1.RunnerPhaseUnknown, schedule.RunnerGCAfter+time.Second)
+	lost := runner("lost", v1alpha1.RunnerPhaseUnknown, schedule.RunnerGCAfter-time.Minute)
+	ready := runner("ready", v1alpha1.RunnerPhaseReady, schedule.RunnerGCAfter-time.Minute)
+	noBeat := &v1alpha1.Runner{
+		ObjectMeta: metav1.ObjectMeta{Name: "nobeat", CreationTimestamp: metav1.NewTime(now.Add(-schedule.RunnerGCAfter - time.Second))},
+		Status:     v1alpha1.RunnerStatus{Phase: v1alpha1.RunnerPhaseUnknown},
+	}
+	for _, r := range []*v1alpha1.Runner{gone, lost, ready, noBeat} {
+		s.ObserveRunner(r.Name, r)
+	}
+	names := func() []string {
+		var out []string
+		for _, f := range s.runnerFacets() {
+			out = append(out, f.Name)
+		}
+		return out
+	}
+	if got, want := names(), []string{"lost", "ready"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("runners = %v, want %v", got, want)
+	}
+
+	now = now.Add(2 * time.Minute)
+	s.Flush()
+	// Only an Unknown runner expires: a Ready one is the controller's to mark Unknown first.
+	if got, want := names(), []string{"ready"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("runners after the GC time = %v, want %v", got, want)
+	}
+	if got := s.runnerSummary().Total; got != 1 {
+		t.Errorf("summary total = %d, want 1", got)
 	}
 }
