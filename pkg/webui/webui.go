@@ -72,6 +72,7 @@ func (h *hub) handler() http.Handler {
 	// The group name is a query parameter: names often hold slashes, and a proxy may
 	// decode an escaped slash in the path, which then no longer matches a route.
 	mux.HandleFunc("GET /api/group", h.serveGroup)
+	mux.HandleFunc("GET /api/entry", h.serveEntry)
 	return mux
 }
 

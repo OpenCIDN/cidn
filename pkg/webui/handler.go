@@ -211,3 +211,23 @@ func (h *hub) serveGroup(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-cache")
 	_ = json.NewEncoder(w).Encode(members)
 }
+
+// serveEntry returns the entry named by the id parameter, listed by the stream or not:
+// the client asks for the Blob of a Chunk when the filters left the Blob out.
+func (h *hub) serveEntry(w http.ResponseWriter, r *http.Request) {
+	run := h.acquire()
+	defer h.release()
+	select {
+	case <-run.synced:
+	case <-r.Context().Done():
+		return
+	}
+	e := run.store.Get(r.URL.Query().Get("id"))
+	if e == nil {
+		http.Error(w, "no such entry", http.StatusNotFound)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-cache")
+	_ = json.NewEncoder(w).Encode(e)
+}
