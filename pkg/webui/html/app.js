@@ -11,15 +11,22 @@ const defaultPhases = () => new Set(DEFAULT_PHASES);
 const isDefaultPhases = set => set.size === DEFAULT_PHASES.length && DEFAULT_PHASES.every(p => set.has(p));
 // Kinds listed by the items view; groups have a view of their own.
 const KINDS = ['blob', 'chunk'];
-const VIEWS = ['items', 'groups'];
-// Sorts that only make sense in one view.
-const VIEW_SORTS = { items: ['priority', 'retry'], groups: ['members'] };
-const sortAllowed = (sort, view) => !Object.entries(VIEW_SORTS).some(([v, list]) => v !== view && list.includes(sort));
+const VIEWS = ['items', 'groups', 'runners'];
+// Sorts each view offers besides the common ones.
+const COMMON_SORTS = ['status', 'name', 'created', 'speed'];
+const ENTRY_SORTS = ['updated', 'progress', 'size', 'duration'];
+const VIEW_SORTS = {
+    items: [...ENTRY_SORTS, 'priority', 'retry'], groups: [...ENTRY_SORTS, 'members'], runners: ['load', 'heartbeat'],
+};
+const sortAllowed = (sort, view) => COMMON_SORTS.includes(sort) || VIEW_SORTS[view].includes(sort);
+// What a runner is doing: its phase, Cordoned for a Ready one that is unschedulable,
+// Legacy for a runner too old to report a Runner object.
+const RUNNER_STATUSES = ['Ready', 'Cordoned', 'Draining', 'Unknown', 'Legacy'];
 const OVERSCAN = 8;
 const TAG_COLORS = ['#607D8B', '#795548', '#00897B', '#388E3C', '#1976D2', '#7B1FA2', '#C2185B', '#F57C00'];
 const DEFAULT_ORDER = {
     status: 'asc', name: 'asc', created: 'desc', updated: 'desc', progress: 'desc', size: 'desc', speed: 'desc',
-    duration: 'desc', priority: 'desc', retry: 'desc', members: 'desc',
+    duration: 'desc', priority: 'desc', retry: 'desc', members: 'desc', load: 'desc', heartbeat: 'desc',
 };
 
 const $ = id => document.getElementById(id);
@@ -35,7 +42,7 @@ const els = {
     list: $('list'), empty: $('empty'), conn: $('conn'), summary: $('summary'), views: $('views'),
     phaseTabs: $('phase-tabs'), kinds: $('kinds'), q: $('q'), tagSelect: $('tag-select'),
     handlerSelect: $('handler-select'), sourceSelect: $('source-select'), codeSelect: $('code-select'), retried: $('retried'),
-    runners: $('runners'), runnersSummary: $('runners-summary'), runnerRows: $('runner-rows'),
+    runnerStates: $('runner-states'), runnerGrid: $('runner-grid'), runnerEmpty: $('runner-empty'),
     group: $('group'), groupList: $('group-list'), errors: $('errors'),
     sort: $('sort'), order: $('order'), clear: $('clear'), active: $('active-filters'),
     resultInfo: $('result-info'), filters: $('filters'),
@@ -47,8 +54,11 @@ const ROW_H = parseFloat(getComputedStyle(document.documentElement).getPropertyV
 const state = {
     view: 'items', phases: defaultPhases(), kinds: new Set(), tags: [], handlers: [], sources: [], codes: [], group: '', q: '',
     errors: false, retried: false, sort: 'status', order: 'asc', id: '',
+    // The runners view has a search and a state filter of its own.
+    runnerQ: '', runnerStatuses: new Set(),
 };
 const groupsView = () => state.view === 'groups';
+const runnersView = () => state.view === 'runners';
 
 // The state lives in the URL fragment, e.g. #phase=Running&q=nginx&id=blob:x.
 // A bare fragment without '=' (#group:foo, the old anchor format) selects an item.
@@ -85,7 +95,9 @@ function readURL() {
     state.sources = [...new Set(list('source'))];
     state.codes = [...new Set(list('code'))];
     state.retried = p.get('retried') === '1';
-    state.q = p.get('q') || '';
+    if (runnersView()) state.runnerQ = p.get('q') || '';
+    else state.q = p.get('q') || '';
+    state.runnerStatuses = new Set(list('state').filter(v => RUNNER_STATUSES.includes(v)));
     state.errors = p.get('error') === '1';
     state.sort = DEFAULT_ORDER[p.get('sort')] && sortAllowed(p.get('sort'), state.view) ? p.get('sort') : 'status';
     state.order = p.get('order') === 'asc' || p.get('order') === 'desc' ? p.get('order') : DEFAULT_ORDER[state.sort];
@@ -96,6 +108,8 @@ function readURL() {
 function serverQuery() {
     const p = new URLSearchParams();
     p.set('view', state.view);
+    // Runners are few and all streamed: they are filtered here, not by the server.
+    if (runnersView()) return p;
     p.set('phase', PHASES.filter(ph => state.phases.has(ph)).join(','));
     if (!groupsView()) {
         if (state.kinds.size) p.set('kind', [...state.kinds].join(','));
@@ -113,7 +127,11 @@ function serverQuery() {
 
 function writeURL() {
     const p = serverQuery();
-    if (!groupsView()) p.delete('view');
+    if (state.view === 'items') p.delete('view');
+    if (runnersView()) {
+        if (state.runnerQ.trim()) p.set('q', state.runnerQ.trim());
+        if (state.runnerStatuses.size) p.set('state', RUNNER_STATUSES.filter(st => state.runnerStatuses.has(st)).join(','));
+    }
     if (isDefaultPhases(state.phases)) p.delete('phase');
     if (state.sort !== 'status') p.set('sort', state.sort);
     if (state.order !== DEFAULT_ORDER[state.sort]) p.set('order', state.order);
@@ -131,6 +149,8 @@ let facets = null;
 let ready = false;
 let selectedId = null;
 let selectedEntry = null;     // entry shown in the drawer when it is not in the list
+let runners = null;           // every runner, as streamed in the runners view; null until then
+let shownRunners = [];        // those matching the filters of the view
 
 function trackSpeed(e) {
     if (e.phase !== 'Running') {
@@ -515,84 +535,288 @@ function renderList() {
 
 // ---------- Summary, facets and filter bar ----------
 function renderSummary() {
-    const html = facets ? `<span>Total <b>${facets.global.total.toLocaleString()}</b></span>` : '';
+    let html = '';
+    if (facets) {
+        html = `<span>Total <b>${facets.global.total.toLocaleString()}</b></span>`;
+        const rs = facets.global.runnerSummary;
+        if (rs && rs.total) {
+            html += `<a href="#" class="runner-sum" title="${rs.total} runners, ${rs.running} chunks running: open the Runners view">` +
+                `<span class="speed">↓ <b>${fmtBytes(rs.speed)}/s</b></span></a>`;
+        }
+    }
     if (els.summary._html !== html) {
         els.summary._html = html;
         els.summary.innerHTML = html;
     }
 }
 
-// runnerRank puts runners that take chunks first and lost ones last.
-const RUNNER_RANK = { Ready: 0, '': 0, Draining: 1, Unknown: 2 };
-const runnerRank = r => (RUNNER_RANK[r.phase || ''] ?? 1) + (r.unschedulable && r.phase === 'Ready' ? 1 : 0);
+// ---------- Runners ----------
+const runnerId = name => 'runner:' + name;
+const RUNNER_STATUS_TEXT = {
+    Ready: 'Takes chunks',
+    Cordoned: 'Unschedulable: finishes its chunks and gets no new ones',
+    Draining: 'Shutting down: accepts no new chunks',
+    Unknown: 'Stopped reporting itself; its chunks were handed back',
+    Legacy: 'Reports no Runner object (older runner); claims chunks itself',
+};
 
-// runnerState is the label of a runner's phase, or '' for a runner too old to report itself.
-function runnerState(r) {
-    if (!r.phase) return '';
+// runnerRank puts runners that take chunks first and lost ones last.
+const RUNNER_RANK = { Ready: 0, Legacy: 0, Cordoned: 1, Draining: 1, Unknown: 2 };
+const runnerRank = r => RUNNER_RANK[r.status] ?? 1;
+
+// runnerStatus is what a runner is doing, one of RUNNER_STATUSES unless its phase is a newer one.
+function runnerStatus(r) {
+    if (!r.phase) return 'Legacy';
     if (r.phase === 'Ready' && r.unschedulable) return 'Cordoned';
     return r.phase;
 }
 
-function runnerTitle(r) {
-    const lines = [r.name];
-    if (!r.phase) {
-        lines.push('Reports no Runner object (older runner); claims chunks itself');
-    } else {
-        lines.push('Phase: ' + r.phase + (r.unschedulable ? ' (unschedulable)' : ''));
-        if (r.phase === 'Unknown') lines.push('Stopped reporting itself; its chunks were handed back');
-        if (r.capacity) lines.push(`Capacity: ${r.capacity} chunks` + (r.lightCapacity ? `, ${r.lightCapacity} light` : ', light chunks shared'));
-        if (r.bandwidth) lines.push(`Bandwidth: ${fmtBytes(r.bandwidth)}/s, using ${Math.round(r.speed / r.bandwidth * 100)}%`);
-        if (r.upload) lines.push(`Upload: ${fmtBytes(r.upload)}/s`);
-        for (const h of r.hosts || []) {
-            let line = `  ${h.upload ? '↑' : '↓'} ${h.host}: ${fmtBytes(h.speed || 0)}/s`;
-            if (h.throttled > Date.now()) line += `, throttled for ${fmtSpan((h.throttled - Date.now()) / 1000)}`;
-            lines.push(line);
-        }
-        if (r.version) lines.push('Version: ' + r.version);
-        if (r.heartbeat) lines.push(`Last heartbeat: ${new Date(r.heartbeat).toLocaleString()} (${fmtSpan((Date.now() - r.heartbeat) / 1000)} ago)`);
-    }
-    lines.push(state.handlers.includes(r.name) ? 'Click to remove filter' : 'Click to filter by ' + r.name);
-    return lines.join('\n');
+// runnerIcon is the icon of a runner: busy or idle while it takes chunks.
+function runnerIcon(r) {
+    if (r.status === 'Unknown') return 'Failed';
+    if (r.status === 'Ready' || r.status === 'Legacy') return r.running ? 'Running' : 'idle';
+    return 'Pending';
 }
 
-function renderRunners() {
-    const runners = [...((facets && facets.global.runners) || [])].sort((a, b) =>
-        runnerRank(a) - runnerRank(b) || b.speed - a.speed || (a.name < b.name ? -1 : 1));
-    let speed = 0, running = 0, lost = 0;
-    for (const r of runners) {
-        speed += r.speed;
-        running += r.running;
-        if (r.phase === 'Unknown') lost++;
+// Runners are sorted here, by what the sort means for a runner.
+const runnerSortKeys = {
+    status: r => runnerRank(r) * 1e15 - r.speed, // those taking chunks first, then the fastest
+    name: r => r.name,
+    created: r => r.created || 0,
+    speed: r => Math.max(r.speed, r.upload || 0),
+    load: r => r.running + (r.assigned || 0),
+    heartbeat: r => r.heartbeat || 0,
+};
+
+// runnerSlots returns the runner's two kinds of slots: those for chunks with a
+// destination and those for light chunks, each with the chunks running in them and
+// the ones assigned that did not start yet. Light chunks have slots of their own
+// if the runner says so, else they take chunk slots.
+function runnerSlots(r) {
+    const light = { label: 'Light', used: r.light || 0, held: r.assignedLight || 0, slots: r.lightCapacity || 0 };
+    const chunks = { label: 'Chunks', used: r.running, held: r.assigned || 0, slots: r.capacity || 0 };
+    if (!light.slots) return [chunks];
+    chunks.used -= light.used;
+    chunks.held -= light.held;
+    return [chunks, light];
+}
+
+// Past this many slots a row of cells no longer reads: a plain meter stands in.
+const MAX_SLOT_CELLS = 32;
+
+// slotMeter draws slots one cell each: running, assigned and not started, free.
+function slotMeter({ label, used, held, slots }) {
+    const total = Math.max(slots, used + held);
+    const free = Math.max(0, slots - used - held);
+    const box = el('span', 'slots');
+    box.title = `${label}: ${used} running` + (held ? `, ${held} assigned and not started` : '') + (slots ? `, ${free} of ${slots} free` : '');
+    if (total > MAX_SLOT_CELLS) {
+        box.className = 'meter';
+        const fill = el('span', 'fill');
+        fill.style.width = (used / total * 100).toFixed(1) + '%';
+        const hold = el('span', 'fill held');
+        hold.style.width = (held / total * 100).toFixed(1) + '%';
+        box.append(fill, hold);
+        return box;
     }
-    els.runners.hidden = runners.length === 0;
-    els.runnersSummary.innerHTML = `Runners <b>${runners.length}</b>` +
-        (lost ? ` · <span class="runner-lost"><b>${lost}</b> unknown</span>` : '') +
-        `<span class="wide"> · ${running} running</span> · <span class="speed">↓ <b>${fmtBytes(speed)}/s</b></span>`;
-    const max = Math.max(1, ...runners.map(r => r.speed));
-    els.runnerRows.replaceChildren(...runners.map(r => {
-        const tr = el('tr');
-        tr.classList.toggle('on', state.handlers.includes(r.name));
-        const st = runnerState(r);
-        tr.dataset.phase = st;
-        const name = el('td', 'rname');
-        name.append(el('span', '', r.name));
-        if (st) name.append(el('span', 'rphase', st));
-        if ((r.hosts || []).some(h => h.throttled > Date.now())) name.append(el('span', 'rphase rthrottled', 'Throttled'));
-        const bar = el('div', 'rbar');
-        bar.style.width = (r.speed / max * 100).toFixed(1) + '%';
-        const sp = el('td', 'speed');
-        sp.append(el('span', '', fmtBytes(r.speed) + '/s' + (r.bandwidth ? ' / ' + fmtBytes(r.bandwidth) + '/s' : '')), bar);
-        tr.append(name, el('td', '', r.capacity ? `${r.running} / ${r.capacity}` : String(r.running)), sp);
-        tr.title = runnerTitle(r);
-        tr.onclick = () => {
-            state.handlers = state.handlers.includes(r.name)
-                ? state.handlers.filter(v => v !== r.name)
-                : [...state.handlers, r.name];
-            els.runners.open = false;
-            filtersChanged();
-        };
-        return tr;
-    }));
+    for (let i = 0; i < total; i++) box.append(el('i', i < used ? 'on' : i < used + held ? 'held' : ''));
+    return box;
+}
+
+// runnerMeters lists what limits a runner, one meter a row: its slots and its bandwidth.
+function runnerMeters(r) {
+    const list = el('div', 'meters');
+    const row = (label, bar, figure, note) => {
+        const fig = el('span', 'fig', figure);
+        if (note) fig.append(el('small', '', note));
+        list.append(el('span', 'label', label), bar, fig);
+    };
+    for (const s of runnerSlots(r)) {
+        if (!s.slots && !s.used && !s.held && s.label !== 'Chunks') continue;
+        row(s.label, slotMeter(s), s.slots ? `${s.used}/${s.slots}` : String(s.used), s.held ? ` +${s.held} assigned` : '');
+    }
+    if (r.bandwidth) {
+        const share = r.speed / r.bandwidth;
+        const bar = el('span', 'meter');
+        const fill = el('span', 'fill');
+        fill.style.width = Math.min(100, share * 100).toFixed(1) + '%';
+        bar.append(fill);
+        bar.title = `Downloads ${fmtBytes(r.speed)}/s of the ${fmtBytes(r.bandwidth)}/s it can`;
+        // A limit is a round figure: 100 MiB/s, not 100.00 MiB/s.
+        row('Bandwidth', bar, Math.round(share * 100) + '%', ` of ${fmtBytes(r.bandwidth).replace(/\.0+ /, ' ')}/s`);
+    }
+    return list;
+}
+
+// hostLine shows what a runner does with one host; onClick, if given, makes it a link.
+function hostLine(h, now) {
+    const line = el('div', 'host-line');
+    const dir = el('span', 'dir', h.upload ? '↑' : '↓');
+    dir.title = h.upload ? 'Uploads to this host' : 'Downloads from this host';
+    line.append(dir, el('span', 'host', h.host));
+    if (h.throttled > now) {
+        const note = el('span', 'throttle', `throttled ${fmtSpan((h.throttled - now) / 1000)}`);
+        note.title = `Answered 429 Too Many Requests; taken again at ${new Date(h.throttled).toLocaleString()}`;
+        line.append(note);
+    }
+    line.append(el('span', 'fig', fmtBytes(h.speed || 0) + '/s'));
+    return line;
+}
+
+// Hosts a card names before it sums the rest up; the drawer lists them all.
+const CARD_HOSTS = 3;
+
+// fillCard draws a runner as a card: who it is, how fast it transfers, how full
+// its slots are and which hosts it talks to.
+function fillCard(card, r, now) {
+    card.dataset.status = r.status;
+    const head = el('div', 'rc-head');
+    const name = el('span', 'name', r.name);
+    name.title = r.name;
+    head.append(icon(runnerIcon(r)), name);
+    const badge = el('span', 'rphase s-' + r.status, r.status);
+    badge.title = RUNNER_STATUS_TEXT[r.status] || '';
+    head.append(badge);
+    const throttled = r.hosts.filter(h => h.throttled > now).length;
+    if (throttled) {
+        const b = el('span', 'rphase s-Throttled', 'Throttled');
+        b.title = `${throttled} of its hosts answered 429 Too Many Requests`;
+        head.append(b);
+    }
+
+    const sub = [];
+    if (r.version) sub.push(r.version);
+    if (r.created) sub.push(`registered ${fmtSpan(now / 1000 - r.created)} ago`);
+    const subLine = el('div', 'rc-sub', sub.join(' · '));
+    if (r.heartbeat) {
+        // A heartbeat is only worth a warning when it is late.
+        const silent = (now - r.heartbeat) / 1000;
+        const beat = el('span', silent >= 30 && r.status !== 'Draining' ? 'late' : '', silent >= 30 ? `silent for ${fmtSpan(silent)}` : `heartbeat ${fmtSpan(silent)} ago`);
+        beat.title = 'Last heartbeat: ' + new Date(r.heartbeat).toLocaleString();
+        if (sub.length) subLine.append(' · ');
+        subLine.append(beat);
+    } else if (!r.phase) {
+        subLine.textContent = RUNNER_STATUS_TEXT.Legacy;
+    }
+
+    const stats = el('div', 'rc-stats');
+    const stat = (label, value, title) => {
+        const box = el('div', 'stat');
+        const [num, unit] = value.split(' ');
+        const v = el('span', 'value', num);
+        v.append(el('small', '', ' ' + unit + '/s'));
+        box.append(el('span', 'label', label), v);
+        if (title) box.title = title;
+        stats.append(box);
+    };
+    stat('↓ Download', fmtBytes(r.speed), r.phase ? '' : 'Measured from the progress of its chunks');
+    stat('↑ Upload', fmtBytes(r.upload || 0), r.phase ? '' : 'Older runners do not report their upload speed');
+
+    const nodes = [head, subLine, stats, runnerMeters(r)];
+    const errText = r.conditions.join(' | ') || (r.status === 'Unknown' ? RUNNER_STATUS_TEXT.Unknown : '');
+    if (errText) {
+        const err = el('div', 'rc-err', errText);
+        err.title = errText;
+        nodes.push(err);
+    }
+    if (r.hosts.length) {
+        const hosts = el('div', 'rc-hosts');
+        hosts.append(...r.hosts.slice(0, CARD_HOSTS).map(h => hostLine(h, now)));
+        const more = r.hosts.length - CARD_HOSTS;
+        if (more > 0) hosts.append(el('div', 'more', `+${more} more host${more === 1 ? '' : 's'}`));
+        nodes.push(hosts);
+    }
+    card.replaceChildren(...nodes);
+}
+
+// renderRunners lays the matching runners out as cards, in the order of the sort.
+const cards = new Map(); // runner id -> card
+let runnerClock = 0;     // bumped when texts that follow the clock are due
+function renderRunners() {
+    const key = runnerSortKeys[state.sort] || runnerSortKeys.status;
+    const dir = state.order === 'desc' ? -1 : 1;
+    const list = shownRunners.map(r => ({ k: key(r), r }))
+        .sort((a, b) => a.k < b.k ? -dir : a.k > b.k ? dir : a.r.name < b.r.name ? -1 : a.r.name > b.r.name ? 1 : 0)
+        .map(x => x.r);
+    const now = Date.now();
+    const seen = new Set();
+    for (const r of list) {
+        seen.add(r.id);
+        let card = cards.get(r.id);
+        if (!card) {
+            card = el('div', 'rcard');
+            card.setAttribute('role', 'listitem');
+            card.tabIndex = 0;
+            card.dataset.id = r.id;
+            cards.set(r.id, card);
+        }
+        if (card._r !== r || card._clock !== runnerClock) {
+            card._r = r;
+            card._clock = runnerClock;
+            fillCard(card, r, now);
+        }
+        card.classList.toggle('sel', r.id === selectedId);
+    }
+    for (const id of cards.keys()) if (!seen.has(id)) cards.delete(id);
+    const orderKey = list.map(r => r.id).join('\n');
+    if (els.runnerGrid._key !== orderKey) {
+        els.runnerGrid._key = orderKey;
+        els.runnerGrid.replaceChildren(...list.map(r => cards.get(r.id)));
+    }
+    els.runnerEmpty.hidden = !(runners && list.length === 0);
+}
+
+// prepareRunner fills in what the view derives of a streamed runner.
+function prepareRunner(r) {
+    r.id = runnerId(r.name);
+    r.kind = 'runner';
+    r.hosts = r.hosts || [];
+    r.conditions = r.conditions || [];
+    r.status = runnerStatus(r);
+    r.search = [r.name, r.version || '', r.status, ...r.hosts.map(h => h.host), ...r.conditions].join('\n').toLowerCase();
+    return r;
+}
+
+// applyRunners picks the runners matching the search and the selected states.
+function applyRunners() {
+    const terms = [], excludes = [];
+    for (const t of state.runnerQ.toLowerCase().split(/\s+/)) {
+        if (t.startsWith('-')) { if (t.length > 1) excludes.push(t.slice(1)); } else if (t) terms.push(t);
+    }
+    const counts = {};
+    shownRunners = [];
+    for (const r of runners || []) {
+        if (r.id === selectedId) selectedEntry = r;
+        if (!terms.every(t => r.search.includes(t)) || excludes.some(t => r.search.includes(t))) continue;
+        counts[r.status] = (counts[r.status] || 0) + 1;
+        if (state.runnerStatuses.size && !state.runnerStatuses.has(r.status)) continue;
+        shownRunners.push(r);
+    }
+    for (const b of els.runnerStates.querySelectorAll('button')) {
+        b.querySelector('.count').textContent = (counts[b.dataset.status] || 0).toLocaleString();
+    }
+    schedule();
+}
+
+// showRunnerItems lists what a runner handles in the items view, of one source if given.
+function showRunnerItems(name, phases, source) {
+    setView('items', false);
+    Object.assign(state, {
+        handlers: [name], sources: source ? [source] : [], phases: new Set(phases), kinds: new Set(),
+        tags: [], codes: [], group: '', q: '', errors: false, retried: false,
+    });
+    filtersChanged();
+    window.scrollTo({ top: 0 });
+}
+
+// openRunner switches to the runners view and selects a runner there.
+function openRunner(name) {
+    setView('runners', false);
+    state.runnerQ = '';
+    state.runnerStatuses = new Set();
+    state.id = runnerId(name);
+    appliedId = null;
+    filtersChanged();
 }
 
 function renderFacets() {
@@ -603,7 +827,10 @@ function renderFacets() {
         b.querySelector('.count').textContent = (counts[ph] || 0).toLocaleString();
     }
     const kinds = facets.global.kinds || {};
-    const viewCounts = { items: (kinds.blob || 0) + (kinds.chunk || 0), groups: kinds.group || 0 };
+    const viewCounts = {
+        items: (kinds.blob || 0) + (kinds.chunk || 0), groups: kinds.group || 0,
+        runners: (facets.global.runnerSummary || {}).total || 0,
+    };
     for (const b of els.views.querySelectorAll('button')) {
         b.querySelector('.count').textContent = viewCounts[b.dataset.view].toLocaleString();
     }
@@ -615,7 +842,6 @@ function renderFacets() {
     fillSelect(els.handlerSelect, facets.global.handlers, state.handlers, 'Handler');
     fillSelect(els.sourceSelect, facets.global.sources, state.sources, 'Source');
     fillSelect(els.codeSelect, facets.global.codes, state.codes, 'Status code');
-    renderRunners();
     // Group suggestions
     const groups = facets.global.groups || [];
     const groupKey = groups.map(g => g.name + g.count).join('|');
@@ -667,11 +893,32 @@ function retentionText() {
 }
 
 function renderResultInfo() {
-    const shown = items.size;
     if (!ready) {
         els.resultInfo.textContent = 'Loading…';
         return;
     }
+    if (runnersView()) {
+        if (!runners) {
+            els.resultInfo.textContent = 'Loading…';
+            return;
+        }
+        let used = 0, slots = 0, down = 0, up = 0;
+        for (const r of shownRunners) {
+            const chunks = runnerSlots(r)[0];
+            if (chunks.slots) { used += chunks.used; slots += chunks.slots; }
+            down += r.speed;
+            up += r.upload || 0;
+        }
+        const n = shownRunners.length;
+        let text = n === runners.length ? `${n.toLocaleString()} runners` : `${n.toLocaleString()} of ${runners.length.toLocaleString()} runners`;
+        if (slots) text += ` · ${used}/${slots} chunk slots in use`;
+        text += ` · ↓ ${fmtBytes(down)}/s`;
+        if (up) text += ` ↑ ${fmtBytes(up)}/s`;
+        if (els.resultInfo.textContent !== text) els.resultInfo.textContent = text;
+        els.resultInfo.title = 'Runners that report themselves, and older ones as long as they hold chunks.';
+        return;
+    }
+    const shown = items.size;
     let text = `${shown.toLocaleString()} matching ${groupsView() ? 'groups' : 'items'}, as currently stored in the cluster`;
     if (oldestCreated) text += ` (oldest created ${fmtSpan(Date.now() / 1000 - oldestCreated)} ago)`;
     let title = 'The list only holds Blobs and Chunks that still exist; removed ones are gone from it.';
@@ -687,6 +934,7 @@ function renderResultInfo() {
 const SEARCH_HINT = {
     items: 'Search name, group, tag, source, handler, error   ( -word excludes, / to focus )',
     groups: 'Search group name   ( -word excludes, / to focus )',
+    runners: 'Search runner name, version, host   ( -word excludes, / to focus )',
 };
 
 function renderFilterBar() {
@@ -705,7 +953,13 @@ function renderFilterBar() {
         b.classList.toggle('on', state.kinds.has(b.dataset.kind));
         b.setAttribute('aria-pressed', b.classList.contains('on'));
     }
-    if (document.activeElement !== els.q) els.q.value = state.q;
+    for (const b of els.runnerStates.querySelectorAll('button')) {
+        b.classList.toggle('on', state.runnerStatuses.has(b.dataset.status));
+        b.setAttribute('aria-pressed', b.classList.contains('on'));
+    }
+    const q = runnersView() ? state.runnerQ : state.q;
+    if (document.activeElement !== els.q || els.q._view !== state.view) els.q.value = q;
+    els.q._view = state.view;
     if (document.activeElement !== els.group) els.group.value = state.group;
     els.errors.setAttribute('aria-pressed', state.errors);
     els.retried.setAttribute('aria-pressed', state.retried);
@@ -722,13 +976,13 @@ function renderFilterBar() {
         p.appendChild(x);
         return p;
     };
-    const pills = groupsView() ? [] : [
+    const pills = state.view !== 'items' ? [] : [
         ...state.tags.map(t => pill(t, tagColor(t), () => { state.tags = state.tags.filter(v => v !== t); })),
         ...state.handlers.map(h => pill('handler: ' + h, '#5D4037', () => { state.handlers = state.handlers.filter(v => v !== h); })),
         ...state.sources.map(h => pill('source: ' + h, '#00695C', () => { state.sources = state.sources.filter(v => v !== h); })),
         ...state.codes.map(c => pill('HTTP ' + c, '#B71C1C', () => { state.codes = state.codes.filter(v => v !== c); })),
     ];
-    if (state.group && !groupsView()) {
+    if (state.group && state.view === 'items') {
         const p = el('span', 'pill', 'group: ');
         p.style.backgroundColor = '#546E7A';
         const open = el('a', 'pill-link', state.group);
@@ -754,15 +1008,20 @@ function schedule() {
 let oldestCreated = 0;
 function flushRender() {
     frame = 0;
-    if (needSort) {
-        // Membership may have changed: recompute how far back the list goes.
-        oldestCreated = 0;
-        for (const e of items.values()) {
-            if (e.created > 0 && (!oldestCreated || e.created < oldestCreated)) oldestCreated = e.created;
+    if (runnersView()) {
+        // Runners are cards in a grid of their own; the list waits for its view.
+        renderRunners();
+    } else {
+        if (needSort) {
+            // Membership may have changed: recompute how far back the list goes.
+            oldestCreated = 0;
+            for (const e of items.values()) {
+                if (e.created > 0 && (!oldestCreated || e.created < oldestCreated)) oldestCreated = e.created;
+            }
+            sortOrder();
         }
-        sortOrder();
+        renderList();
     }
-    renderList();
     renderSummary();
     renderResultInfo();
     if (selectedId && !els.drawer.hidden) renderDrawer(false);
@@ -778,6 +1037,13 @@ setInterval(() => {
     drawerEntry = null;
     schedule();
 }, 30000);
+// The runners view shows how long hosts stay throttled and runners silent: keep those current.
+setInterval(() => {
+    if (!runnersView()) return;
+    runnerClock++;
+    drawerEntry = null;
+    schedule();
+}, 5000);
 window.addEventListener('resize', () => { measure(); schedule(); });
 new ResizeObserver(() => { measure(); schedule(); updateFades(); }).observe(els.filters);
 
@@ -827,6 +1093,10 @@ function renderDrawer(force) {
     if (!force && e === drawerEntry) return;
     drawerEntry = e;
     els.dTitle.textContent = e.name;
+    if (e.kind === 'runner') {
+        renderRunnerDrawer(e);
+        return;
+    }
     els.dIcon.firstElementChild.setAttribute('href', '#icon-' + e.phase);
 
     const dl = el('dl');
@@ -853,7 +1123,16 @@ function renderDrawer(force) {
     const sp = speeds.get(e.id);
     if (sp && sp.speed) row('Speed', `${fmtBytes(sp.speed)}/s${sp.eta ? ', ETA ' + fmtDuration(sp.eta) : ''}`);
     if (e.sources && e.sources.length) row('Source', e.sources.join(', '));
-    if (e.handler) row('Handler', e.handler);
+    if (e.handler && e.kind === 'chunk') {
+        // Chunks are handled by runners.
+        const a = el('a', 'link-btn', e.handler);
+        a.href = '#';
+        a.title = 'Open the runner in the Runners view';
+        a.onclick = ev => { ev.preventDefault(); openRunner(e.handler); };
+        row('Handler', a);
+    } else if (e.handler) {
+        row('Handler', e.handler);
+    }
     if (e.priority) row('Priority', String(e.priority));
     if (e.statusCode) row('Source status', httpStatus(e.statusCode));
     if (e.retry || e.maxRetry) row('Retries', `${e.retry || 0}${e.maxRetry ? ' of ' + e.maxRetry : ''}`);
@@ -884,6 +1163,73 @@ function renderDrawer(force) {
         const box = el('div', 'members');
         nodes.push(el('h3', '', 'Members'), bar, actions, box);
         renderMembers(box, e.name);
+    }
+    els.dBody.replaceChildren(...nodes);
+}
+
+// renderRunnerDrawer shows everything a runner reports and what it holds.
+function renderRunnerDrawer(r) {
+    els.dIcon.firstElementChild.setAttribute('href', '#icon-' + runnerIcon(r));
+    const now = Date.now();
+    const ago = ms => `${fmtSpan((now - ms) / 1000)} ago`;
+
+    const dl = el('dl');
+    const row = (k, v) => { dl.append(el('dt', '', k)); const d = el('dd'); d.append(v); dl.append(d); };
+    const status = el('span');
+    status.append(el('span', 'rphase s-' + r.status, r.status), ' ' + (RUNNER_STATUS_TEXT[r.status] || ''));
+    row('State', status);
+    if (r.version) row('Version', r.version);
+    if (r.created) row('Registered', `${fmtTime(r.created)} (${ago(r.created * 1000)})`);
+    if (r.heartbeat) row('Last heartbeat', `${new Date(r.heartbeat).toLocaleString()} (${ago(r.heartbeat)})`);
+    row('Download', fmtBytes(r.speed) + '/s' + (r.phase ? '' : ', measured from its chunks'));
+    if (r.upload) row('Upload', fmtBytes(r.upload) + '/s');
+
+    const nodes = [dl, el('h3', '', 'Load'), runnerMeters(r)];
+    const notes = [];
+    if (r.phase && !r.lightCapacity) notes.push(`Light chunks, ${r.light || 0} running, take chunk slots.`);
+    if (r.assigned) notes.push(`${r.assigned} assigned chunk${r.assigned === 1 ? ' has' : 's have'} not started yet.`);
+    if (notes.length) nodes.push(el('p', 'hint', notes.join(' ')));
+    const actions = el('div', 'member-actions');
+    const btn = (label, phases) => {
+        const b = el('button', 'ctl', label);
+        b.type = 'button';
+        b.onclick = () => showRunnerItems(r.name, phases);
+        return b;
+    };
+    actions.append(btn('List running items', ['Running']), btn('List all its items', viewPhases('items')));
+    nodes.push(actions);
+
+    if (r.conditions.length) nodes.push(el('h3', '', 'Conditions'), el('pre', '', r.conditions.join('\n')));
+
+    if (r.hosts.length) {
+        const table = el('table', 'hosts');
+        const head = el('tr');
+        head.append(el('th', '', ''), el('th', '', 'Host'), el('th', 'num', 'Speed'));
+        const body = el('tbody');
+        for (const h of r.hosts) {
+            const tr = el('tr');
+            const dir = el('td', 'dir', h.upload ? '↑' : '↓');
+            dir.title = h.upload ? 'Uploads to this host' : 'Downloads from this host';
+            const left = h.throttled > now ? (h.throttled - now) / 1000 : 0;
+            const host = el('td', 'host', h.host);
+            if (left) {
+                const note = el('div', 'c-pen', `throttled for ${fmtSpan(left)}`);
+                note.title = `Answered 429 Too Many Requests; taken again at ${new Date(h.throttled).toLocaleString()}`;
+                host.append(note);
+            }
+            tr.append(dir, host, el('td', 'num', fmtBytes(h.speed || 0) + '/s'));
+            if (!h.upload) {
+                tr.className = 'link';
+                tr.title = `List the items ${r.name} fetches from ${h.host}`;
+                tr.onclick = () => showRunnerItems(r.name, viewPhases('items'), h.host);
+            }
+            body.append(tr);
+        }
+        const thead = el('thead');
+        thead.append(head);
+        table.append(thead, body);
+        nodes.push(el('h3', '', `Hosts · ${r.hosts.length}`), table);
+        nodes.push(el('p', 'hint', 'The hosts the runner talked to lately, the throttled and the busiest first.'));
     }
     els.dBody.replaceChildren(...nodes);
 }
@@ -961,7 +1307,7 @@ function fitPhases() {
     if (!state.phases.size) state.phases = defaultPhases();
 }
 
-// setView switches between the items and the groups view.
+// setView switches between the items, the groups and the runners view.
 function setView(view, reconnect = true) {
     if (view === state.view) return;
     state.view = view;
@@ -971,6 +1317,7 @@ function setView(view, reconnect = true) {
         state.order = DEFAULT_ORDER.status;
     }
     if (!els.drawer.hidden) closeDrawer();
+    schedule(); // what the view shows of its last visit goes at once
     if (reconnect) {
         filtersChanged();
         window.scrollTo({ top: 0 });
@@ -1007,6 +1354,13 @@ function applySelection() {
     if (items.has(id)) {
         scrollToItem(id);
         openDrawer(id);
+    } else if (id.startsWith('runner:')) {
+        // Not listed under the current filters, but streamed all the same.
+        const r = (runners || []).find(r => r.id === id);
+        if (r) {
+            openDrawer(id, r);
+            requestAnimationFrame(() => { const card = cards.get(id); if (card) card.scrollIntoView({ block: 'nearest' }); });
+        }
     } else if (id.startsWith('group:')) {
         openDrawer(id, null);
         getJSON('group?name=' + encodeURIComponent(id.slice(6))).then(list => {
@@ -1026,6 +1380,7 @@ window.addEventListener('hashchange', () => {
     writeURL(); // normalize, e.g. a bare #group:x anchor; replaceState fires no hashchange
     renderFilterBar();
     if (serverQuery().toString() !== before) connect();
+    else if (runnersView()) applyRunners();
     else { needSort = true; schedule(); }
     if (!state.id && !els.drawer.hidden) {
         els.drawer.hidden = true;
@@ -1051,11 +1406,13 @@ function setConn(s, text) {
 // and the new entries are staged; they replace the list in one frame on READY.
 let staging = null;
 let stagingFacets = null;
+let stagingRunners = null;
 let dimTimer = 0;
 
 function beginLoad() {
     staging = new Map();
     stagingFacets = null;
+    stagingRunners = null;
     clearTimeout(dimTimer);
     dimTimer = setTimeout(() => els.list.classList.add('loading'), 200);
 }
@@ -1076,6 +1433,10 @@ function finishLoad() {
         stagingFacets = null;
         renderFacets();
     }
+    // Only the runners view is streamed the runners.
+    runners = stagingRunners;
+    stagingRunners = null;
+    applyRunners();
     needSort = true;
     ready = true;
     clearTimeout(dimTimer);
@@ -1083,12 +1444,14 @@ function finishLoad() {
     schedule();
 }
 
+let connectedQuery = null; // the server query of the current stream
 function connect() {
     clearTimeout(retryTimer);
     if (es) es.close();
     beginLoad();
     setConn('connecting', 'loading');
-    const src = new EventSource(apiURL('events?' + serverQuery().toString()));
+    connectedQuery = serverQuery().toString();
+    const src = new EventSource(apiURL('events?' + connectedQuery));
     es = src;
     const json = fn => ev => {
         if (es !== src) return;
@@ -1113,6 +1476,12 @@ function connect() {
         if (staging) { stagingFacets = f; return; }
         facets = f; renderFacets(); renderSummary();
     }));
+    src.addEventListener('RUNNERS', json(list => {
+        list = list.map(prepareRunner);
+        if (staging) { stagingRunners = list; return; }
+        runners = list;
+        if (runnersView()) applyRunners();
+    }));
     src.addEventListener('RESET', () => setConn('connecting', 'resyncing'));
     src.onerror = () => {
         if (es !== src) return;
@@ -1132,6 +1501,11 @@ function filtersChanged(delay = 0) {
     writeURL();
     renderFilterBar();
     clearTimeout(connectTimer);
+    // The runners view filters what it already holds.
+    if (runnersView() && connectedQuery === serverQuery().toString()) {
+        applyRunners();
+        return;
+    }
     connectTimer = setTimeout(connect, delay);
 }
 
@@ -1162,6 +1536,30 @@ els.views.addEventListener('click', ev => {
     if (b) setView(b.dataset.view);
 });
 
+els.summary.addEventListener('click', ev => {
+    if (!ev.target.closest('.runner-sum')) return;
+    ev.preventDefault();
+    setView('runners');
+});
+
+els.runnerGrid.addEventListener('click', ev => {
+    const card = ev.target.closest('.rcard');
+    if (card) selectItem(card.dataset.id, card._r);
+});
+els.runnerGrid.addEventListener('keydown', ev => {
+    if (ev.key !== 'Enter' || !ev.target.classList.contains('rcard')) return;
+    selectItem(ev.target.dataset.id, ev.target._r);
+});
+
+els.runnerStates.addEventListener('click', ev => {
+    const b = ev.target.closest('button');
+    if (!b) return;
+    const st = b.dataset.status;
+    state.runnerStatuses.has(st) ? state.runnerStatuses.delete(st) : state.runnerStatuses.add(st);
+    if (state.runnerStatuses.size === RUNNER_STATUSES.length) state.runnerStatuses.clear();
+    filtersChanged();
+});
+
 els.kinds.addEventListener('click', ev => {
     const b = ev.target.closest('button');
     if (!b) return;
@@ -1171,7 +1569,11 @@ els.kinds.addEventListener('click', ev => {
     filtersChanged();
 });
 
-els.q.addEventListener('input', () => { state.q = els.q.value; filtersChanged(250); });
+els.q.addEventListener('input', () => {
+    if (runnersView()) state.runnerQ = els.q.value;
+    else state.q = els.q.value;
+    filtersChanged(250);
+});
 els.group.addEventListener('change', () => { state.group = els.group.value.trim(); filtersChanged(); });
 els.group.addEventListener('keydown', ev => { if (ev.key === 'Enter') els.group.blur(); });
 for (const [select, key] of [[els.tagSelect, 'tags'], [els.handlerSelect, 'handlers'], [els.sourceSelect, 'sources'], [els.codeSelect, 'codes']]) {
@@ -1195,6 +1597,12 @@ els.order.addEventListener('click', () => {
     needSort = true; schedule();
 });
 els.clear.addEventListener('click', () => {
+    if (runnersView()) {
+        state.runnerQ = '';
+        state.runnerStatuses = new Set();
+        filtersChanged();
+        return;
+    }
     Object.assign(state, {
         phases: defaultPhases(), kinds: new Set(), tags: [], handlers: [], sources: [], codes: [], group: '', q: '',
         errors: false, retried: false,
@@ -1225,11 +1633,7 @@ els.list.addEventListener('click', ev => {
 });
 
 els.dClose.addEventListener('click', closeDrawer);
-document.addEventListener('click', ev => {
-    if (els.runners.open && !els.runners.contains(ev.target)) els.runners.open = false;
-});
 document.addEventListener('keydown', ev => {
-    if (ev.key === 'Escape' && els.runners.open) { els.runners.open = false; return; }
     if (ev.key === 'Escape' && !els.drawer.hidden) closeDrawer();
     if (ev.key === '/' && document.activeElement.tagName !== 'INPUT') {
         ev.preventDefault();

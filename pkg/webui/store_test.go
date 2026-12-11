@@ -20,7 +20,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/rand"
+	"net/url"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -348,31 +350,59 @@ func TestRunnerFacetsFromRunnerObjects(t *testing.T) {
 	fast := runner("fast", v1alpha1.RunnerPhaseReady, map[string]int64{v1alpha1.RunnerCapacityBandwidth: 5000})
 	fast.Status.Throughput = v1alpha1.RunnerThroughput{Ingress: 3000, Egress: 2000}
 	fast.Status.Hosts = []v1alpha1.RunnerHostStatus{{Host: "src.example", Direction: v1alpha1.RunnerHostSource, Throughput: 3000}}
+	// Every host is reported: the runners are only sent to the clients listing them.
+	hosts := make([]RunnerHostFacet, 0, 12)
+	for i := 0; i < 12; i++ {
+		host := fmt.Sprintf("h%d.example", i)
+		fast.Status.Hosts = append(fast.Status.Hosts, v1alpha1.RunnerHostStatus{Host: host, Direction: v1alpha1.RunnerHostDestination})
+		hosts = append(hosts, RunnerHostFacet{Host: host, Upload: true})
+	}
+	until := metav1.NewTime(time.UnixMilli(1_060_000))
+	fast.Status.Hosts[0].ThrottledUntil = &until
+	hosts = append([]RunnerHostFacet{{Host: "src.example", Speed: 3000, Throttled: 1_060_000}}, hosts...)
 	lost := runner("lost", v1alpha1.RunnerPhaseUnknown, map[string]int64{v1alpha1.RunnerCapacityChunks: 2})
+	lost.CreationTimestamp = metav1.NewTime(time.Unix(900, 0))
 	lost.Spec.Unschedulable = true
 	lost.Status.HeartbeatTime = metav1.NewTime(beat)
+	lost.Status.Conditions = []v1alpha1.Condition{{Type: v1alpha1.RunnerConditionNotResponding, Message: "silent for 40s"}}
 	for _, r := range []*v1alpha1.Runner{idle, fast, lost} {
 		s.ObserveRunner(r.Name, r)
 	}
 	// A runner too old to report itself shows up from the chunks it holds.
 	s.ObserveChunk("c1", &chunkState{handler: "legacy", running: true})
+	// Running chunks count, the light ones apart, and so do the assigned ones not started.
 	s.ObserveChunk("c2", &chunkState{handler: "idle", running: true})
+	s.ObserveChunk("c3", &chunkState{handler: "idle", running: true, light: true})
+	s.ObserveChunk("c4", &chunkState{handler: "idle", pending: true})
+	s.ObserveChunk("c5", &chunkState{handler: "idle", pending: true, light: true})
+	s.ObserveChunk("c6", &chunkState{handler: "idle"}) // finished: holds nothing
+	s.ObserveChunk("c7", &chunkState{pending: true})   // waits for a runner
 	now = now.Add(time.Second)
 	s.Flush()
 
 	want := []RunnerFacet{
-		{Name: "fast", Phase: "Ready", Bandwidth: 5000, Upload: 2000, Hosts: []RunnerHostFacet{{Host: "src.example", Speed: 3000}}, Speed: 3000},
-		{Name: "idle", Phase: "Ready", Capacity: 4, LightCapacity: 8, Version: "v1", Heartbeat: 990_000, Running: 1},
+		{Name: "fast", Phase: "Ready", Bandwidth: 5000, Upload: 2000, Hosts: hosts, Speed: 3000},
+		{Name: "idle", Phase: "Ready", Capacity: 4, LightCapacity: 8, Version: "v1", Heartbeat: 990_000, Running: 2, Light: 1, Assigned: 2, AssignedLight: 1},
 		{Name: "legacy", Running: 1},
-		{Name: "lost", Phase: "Unknown", Unschedulable: true, Capacity: 2, Heartbeat: 990_000},
+		{Name: "lost", Phase: "Unknown", Unschedulable: true, Capacity: 2, Created: 900, Heartbeat: 990_000, Conditions: []string{"NotResponding: silent for 40s"}},
 	}
 	if got := s.runnerFacets(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("runners = %+v, want %+v", got, want)
 	}
+	if got, want := s.runnerSummary(), (RunnerSummary{Total: 4, Running: 3, Speed: 3000, Upload: 2000}); got != want {
+		t.Fatalf("summary = %+v, want %+v", got, want)
+	}
+
+	// An assigned chunk that starts moves from assigned to running.
+	s.ObserveChunk("c4", &chunkState{handler: "idle", running: true})
+	if got := s.runnerFacets()[1]; got.Running != 3 || got.Light != 1 || got.Assigned != 1 || got.AssignedLight != 1 {
+		t.Fatalf("idle = %+v", got)
+	}
 
 	// Idle runners with a Runner object stay listed; a deleted one goes.
-	s.ObserveChunk("c1", nil)
-	s.ObserveChunk("c2", nil)
+	for _, name := range []string{"c1", "c2", "c3", "c4", "c5", "c6", "c7"} {
+		s.ObserveChunk(name, nil)
+	}
 	s.ObserveRunner("lost", nil)
 	s.ObserveRunner("fast", nil)
 	for i := 0; i < 20; i++ {
@@ -380,7 +410,61 @@ func TestRunnerFacetsFromRunnerObjects(t *testing.T) {
 		s.Flush()
 	}
 	got := s.runnerFacets()
-	if len(got) != 1 || got[0].Name != "idle" || got[0].Running != 0 {
+	if len(got) != 1 || got[0].Name != "idle" || got[0].Running != 0 || got[0].Light != 0 || got[0].Assigned != 0 || got[0].AssignedLight != 0 {
 		t.Fatalf("runners = %+v, want only idle", got)
+	}
+	if len(s.runners) != 0 {
+		t.Fatalf("runner stats = %v, want none", s.runners)
+	}
+}
+
+func TestRunnersStreamedToRunnersView(t *testing.T) {
+	s := NewStore()
+	now := time.Unix(1000, 0)
+	s.now = func() time.Time { return now }
+	s.lastTick = now
+	runner := &v1alpha1.Runner{ObjectMeta: metav1.ObjectMeta{Name: "r1"}, Status: v1alpha1.RunnerStatus{Phase: v1alpha1.RunnerPhaseReady}}
+	s.ObserveRunner("r1", runner)
+
+	items, _, _ := s.Subscribe(ParseFilter(url.Values{"view": {"items"}}))
+	defer s.Unsubscribe(items)
+	if items.runners != nil {
+		t.Fatalf("items view got runners %s", items.runners)
+	}
+	// Nobody lists the runners: they are not serialized.
+	s.Flush()
+	if b := <-items.ch; b.runners != nil || b.facets == nil {
+		t.Fatalf("batch = %+v, want facets only", b)
+	}
+
+	sub, entries, _ := s.Subscribe(ParseFilter(url.Values{"view": {"runners"}}))
+	defer s.Unsubscribe(sub)
+	var got []RunnerFacet
+	if err := json.Unmarshal(sub.runners, &got); err != nil || len(entries) != 0 || len(got) != 1 || got[0].Name != "r1" {
+		t.Fatalf("snapshot: entries = %v, runners = %s (%v)", entries, sub.runners, err)
+	}
+
+	// A change reaches the subscriber; a heartbeat that changes nothing shown does not.
+	runner.Spec.Unschedulable = true
+	s.ObserveRunner("r1", runner)
+	s.Flush()
+	b := <-sub.ch
+	if err := json.Unmarshal(b.runners, &got); err != nil || len(got) != 1 || !got[0].Unschedulable {
+		t.Fatalf("runners = %s (%v)", b.runners, err)
+	}
+	s.ObserveRunner("r1", runner)
+	s.Flush()
+	if b := <-sub.ch; b.runners != nil {
+		t.Fatalf("unchanged runners sent again: %s", b.runners)
+	}
+
+	// A second subscriber does not make the first miss a change in between.
+	runner.Status.Version = "v2"
+	s.ObserveRunner("r1", runner)
+	other, _, _ := s.Subscribe(ParseFilter(url.Values{"view": {"runners"}}))
+	defer s.Unsubscribe(other)
+	s.Flush()
+	if b := <-sub.ch; !strings.Contains(string(b.runners), `"version":"v2"`) {
+		t.Fatalf("runners = %s, want version v2", b.runners)
 	}
 }

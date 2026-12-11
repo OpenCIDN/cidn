@@ -180,8 +180,8 @@ func (h *hub) start() *run {
 		r.store.ObserveChunk(chunk.Name, &st)
 	}))
 
-	// The runner panel reads the Runner objects. They are not waited for: an
-	// apiserver older than the Runner resource leaves the panel to chunk throughput.
+	// The runners view reads the Runner objects. They are not waited for: an
+	// apiserver older than the Runner resource leaves the view to chunk throughput.
 	runnerInformer := informers.NewRunnerInformer(h.client, 0, cache.Indexers{})
 	_, _ = runnerInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj any) {
@@ -341,7 +341,11 @@ func trimChunk(obj any) (any, error) {
 	}
 	meta, shown := trimMeta(&chunk.ObjectMeta)
 	out := &v1alpha1.Chunk{ObjectMeta: meta}
-	// Runner throughput and source status codes are tracked for every chunk.
+	// Runner load and throughput and source status codes are tracked for every chunk.
+	// Of the destinations only their number is kept: a chunk without one is light.
+	if n := len(chunk.Spec.Destination); n > 0 {
+		out.Spec.Destination = make([]v1alpha1.ChunkHTTP, n)
+	}
 	out.Status.HandlerName = chunk.Status.HandlerName
 	out.Status.Phase = chunk.Status.Phase
 	out.Status.Progress = chunk.Status.Progress

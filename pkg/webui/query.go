@@ -50,6 +50,9 @@ type Filter struct {
 	HasError bool
 	// Retried selects entries that were retried at least once.
 	Retried bool
+	// Runners is set by the runners view: the client is streamed every runner
+	// instead of entries.
+	Runners bool
 }
 
 // Views select which kinds of entries a client lists.
@@ -58,6 +61,8 @@ const (
 	ViewItems = "items"
 	// ViewGroups lists group aggregates only.
 	ViewGroups = "groups"
+	// ViewRunners lists the runners, which are not entries: no entry matches.
+	ViewRunners = "runners"
 )
 
 // splitValues returns all comma-separated values of a query parameter.
@@ -94,7 +99,8 @@ func parseBool(s string) bool {
 // partial=1, from before groups had a Partial phase, selects that phase alone.
 //
 // view=items lists only Blobs and Chunks (kind narrows them further), view=groups only group
-// aggregates (kind is ignored). Without a view, kind alone selects the kinds.
+// aggregates (kind is ignored), view=runners no entry but every runner. Without a view,
+// kind alone selects the kinds.
 func ParseFilter(q url.Values) Filter {
 	f := Filter{AnyPhase: true}
 
@@ -125,6 +131,9 @@ func ParseFilter(q url.Values) Filter {
 			f.Kinds = map[string]bool{KindBlob: true, KindChunk: true}
 		}
 		delete(f.Kinds, KindGroup)
+	case ViewRunners:
+		f.Kinds = map[string]bool{}
+		f.Runners = true
 	}
 
 	f.Tags = splitValues(q, "tag")

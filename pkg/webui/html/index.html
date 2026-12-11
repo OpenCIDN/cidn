@@ -51,31 +51,24 @@
         <nav class="views" id="views" role="tablist" aria-label="View">
             <button type="button" role="tab" data-view="items" title="Blobs and Chunks">Items <span class="count"></span></button>
             <button type="button" role="tab" data-view="groups" title="Groups, each aggregating its members">Groups <span class="count"></span></button>
+            <button type="button" role="tab" data-view="runners" title="Runners: their state, load, throughput and hosts">Runners <span class="count"></span></button>
         </nav>
         <div class="summary" id="summary"></div>
-        <details class="runners" id="runners">
-            <summary id="runners-summary" title="Every runner: its phase, load and throughput">Runners</summary>
-            <div class="runner-panel">
-                <table>
-                    <thead>
-                        <tr>
-                            <th>Runner</th>
-                            <th>Running</th>
-                            <th>Speed</th>
-                        </tr>
-                    </thead>
-                    <tbody id="runner-rows"></tbody>
-                </table>
-                <p class="hint">Click a runner to filter by it.</p>
-            </div>
-        </details>
         <span class="conn" id="conn" data-state="connecting">connecting</span>
     </header>
 
     <section class="filters" id="filters">
-        <!-- What to show: phase and kind -->
+        <!-- What to show: phase and kind, or the state of the runners -->
         <div class="frow">
-            <div class="seg" id="phase-tabs" role="group" aria-label="Phase"
+            <div class="seg only-runners" id="runner-states" role="group" aria-label="Runner state"
+                title="Show only runners in these states; none selected shows all">
+                <button type="button" data-status="Ready" title="Takes chunks">Ready <span class="count"></span></button>
+                <button type="button" data-status="Cordoned" title="Unschedulable: gets no new chunks">Cordoned <span class="count"></span></button>
+                <button type="button" data-status="Draining" title="Shutting down">Draining <span class="count"></span></button>
+                <button type="button" data-status="Unknown" title="Stopped reporting itself">Unknown <span class="count"></span></button>
+                <button type="button" data-status="Legacy" title="Older runners that report no Runner object">Legacy <span class="count"></span></button>
+            </div>
+            <div class="seg no-runners" id="phase-tabs" role="group" aria-label="Phase"
                 title="Click to show one phase, Ctrl/Shift+Click to add or remove phases; Running and Pending are shown by default">
                 <button type="button" data-phase="Running"><svg class="ico">
                         <use href="#icon-Running"></use>
@@ -109,11 +102,13 @@
                     <option value="status">Status</option>
                     <option value="name">Name</option>
                     <option value="created">Created</option>
-                    <option value="updated">Updated</option>
-                    <option value="progress">Progress</option>
-                    <option value="size">Size</option>
+                    <option value="updated" class="no-runners">Updated</option>
+                    <option value="progress" class="no-runners">Progress</option>
+                    <option value="size" class="no-runners">Size</option>
                     <option value="speed">Speed</option>
-                    <option value="duration">Duration</option>
+                    <option value="duration" class="no-runners">Duration</option>
+                    <option value="load" class="only-runners">Load</option>
+                    <option value="heartbeat" class="only-runners">Heartbeat</option>
                     <option value="priority" class="only-items">Priority</option>
                     <option value="retry" class="only-items">Retries</option>
                     <option value="members" class="only-groups">Members</option>
@@ -122,7 +117,7 @@
             </div>
             <button type="button" id="clear" class="link-btn">Clear<span class="wide"> filters</span></button>
         </div>
-        <!-- Attribute filters and switches; the groups view has none of them -->
+        <!-- Attribute filters and switches; only the items view has them -->
         <div class="frow only-items">
             <select id="tag-select" class="ctl only-items" aria-label="Add tag filter">
                 <option value="">+ Tag</option>
@@ -152,8 +147,10 @@
     </section>
 
     <main>
-        <div id="list" class="list" role="list"></div>
-        <div id="empty" class="empty" hidden>Nothing matches the current filters.</div>
+        <div id="list" class="list no-runners" role="list"></div>
+        <div id="empty" class="empty no-runners" hidden>Nothing matches the current filters.</div>
+        <div id="runner-grid" class="runner-grid only-runners" role="list"></div>
+        <div id="runner-empty" class="empty only-runners" hidden>No runner matches the current filters.</div>
     </main>
 
     <aside id="drawer" class="drawer" hidden>

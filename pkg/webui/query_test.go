@@ -54,6 +54,10 @@ func TestFilterMatch(t *testing.T) {
 		{"view=groups", group, true},
 		{"view=groups&kind=blob", group, true},
 		{"view=groups&kind=blob", blob, false},
+		{"view=runners", blob, false},
+		{"view=runners", failed, false},
+		{"view=runners", group, false},
+		{"view=runners&kind=blob", blob, false},
 		{"view=items", blob, true},
 		{"view=items", failed, true},
 		{"view=items", group, false},
@@ -102,6 +106,9 @@ func TestFilterMatch(t *testing.T) {
 		f := ParseFilter(q)
 		if got := f.Match(tt.e); got != tt.want {
 			t.Errorf("%q on %s = %v, want %v", tt.query, tt.e.ID, got, tt.want)
+		}
+		if want := q.Get("view") == ViewRunners; f.Runners != want {
+			t.Errorf("%q: Runners = %v, want %v", tt.query, f.Runners, want)
 		}
 	}
 }

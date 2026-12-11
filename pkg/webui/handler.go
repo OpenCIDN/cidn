@@ -98,6 +98,8 @@ func (s *sseWriter) facets(sub *subscriber, global []byte) {
 //	UPSERT    JSON array of entries added or changed
 //	REMOVE    JSON array of ids that were deleted or no longer match
 //	FACETS    counts for the filter bar
+//	RUNNERS   JSON array of every runner, sent with view=runners instead of entries:
+//	          before READY, then whenever a runner changed
 //	RESET     the client fell behind; the stream ends and it should reconnect
 func (h *hub) serveEvents(w http.ResponseWriter, r *http.Request) {
 	flusher, ok := w.(http.Flusher)
@@ -143,6 +145,9 @@ func (h *hub) serveEvents(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	out.facets(sub, global)
+	if filter.Runners {
+		out.event("RUNNERS", sub.runners)
+	}
 	out.event("READY", []byte(strconv.Itoa(len(entries))))
 	if out.flush() != nil {
 		return
@@ -170,6 +175,9 @@ func (h *hub) serveEvents(w http.ResponseWriter, r *http.Request) {
 			}
 			if len(upserts) > 0 {
 				out.array("UPSERT", upserts)
+			}
+			if filter.Runners && b.runners != nil {
+				out.event("RUNNERS", b.runners)
 			}
 			if b.facets != nil {
 				global = b.facets
