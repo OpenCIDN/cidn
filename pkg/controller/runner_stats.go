@@ -41,6 +41,8 @@ type hostStat struct {
 	perChunkAt time.Time
 	// sharedBy is the number of chunks perChunk was measured over.
 	sharedBy int
+	// heartbeat is the runner's heartbeat perChunk was measured from.
+	heartbeat time.Time
 	// throttledUntil keeps the runner off the host after the host answered 429.
 	throttledUntil time.Time
 }
@@ -71,6 +73,12 @@ func (s *runnerStats) stat(key hostKey) *hostStat {
 // of chunks the runner downloads from each source host, as the scheduler's cache
 // shows them, which share the host's speed. Light chunks and chunks done
 // downloading do not: counting them would make a busy runner look slow.
+//
+// A heartbeat gives one speed per host, taken in the first pass that sees chunks
+// downloading from the host: passes come many times between heartbeats, and the
+// chunks that start in between did not share the speed the heartbeat reports.
+// Divided by them, it would make the runner look slower with every chunk it
+// starts, and its bandwidth look free while the next heartbeat is due.
 func (s *runnerStats) report(runner *v1alpha1.Runner, downloading map[string]int, now time.Time) {
 	for _, host := range runner.Status.Hosts {
 		key := hostKey{runner: runner.Name, host: host.Host}
@@ -85,9 +93,13 @@ func (s *runnerStats) report(runner *v1alpha1.Runner, downloading map[string]int
 		}
 		if n := downloading[host.Host]; n > 0 && host.Direction == v1alpha1.RunnerHostSource && host.Throughput > 0 {
 			st := s.stat(key)
+			if st.heartbeat.Equal(runner.Status.HeartbeatTime.Time) {
+				continue
+			}
 			st.perChunk = float64(host.Throughput) / float64(n)
 			st.perChunkAt = now
 			st.sharedBy = n
+			st.heartbeat = runner.Status.HeartbeatTime.Time
 		}
 	}
 }
@@ -121,6 +133,52 @@ func (s *runnerStats) perChunk(runner, host string, now time.Time) (speed float6
 		return 0, 0, false
 	}
 	return st.perChunk, st.sharedBy, true
+}
+
+// priors returns, by host, the speed one chunk got from it on average over the
+// runners that reported one lately: what pickBySpeed expects of a runner that
+// reported none.
+func (s *runnerStats) priors(now time.Time) map[string]float64 {
+	sums := map[string]float64{}
+	counts := map[string]int{}
+	for key, st := range s.hosts {
+		if st.perChunk <= 0 || now.Sub(st.perChunkAt) > estimateTTL {
+			continue
+		}
+		sums[key.host] += st.perChunk
+		counts[key.host]++
+	}
+	for host, n := range counts {
+		sums[host] /= float64(n)
+	}
+	return sums
+}
+
+// expected returns the speed the runner's n chunks downloading from the host are
+// expected to get together: what each was expected to get when pickBySpeed gave
+// it to the runner, as the one after the others. That is the speed a pass counts
+// against the runner's bandwidth for each chunk it assigns, so the bandwidth fills
+// up the same whether the chunks were assigned in one pass or in several. prior
+// is what a runner that reported no speed with the host is expected to get, 0 if
+// no runner reported one.
+func (s *runnerStats) expected(runner, host string, n int, prior float64, now time.Time) float64 {
+	perChunk, sharedBy, ok := s.perChunk(runner, host, now)
+	if !ok {
+		perChunk, sharedBy = prior, 1
+	}
+	var sum float64
+	for held := 0; held < n; held++ {
+		sum += chunkSpeed(perChunk, sharedBy, held)
+	}
+	return sum
+}
+
+// chunkSpeed is the speed a chunk downloading from a host is expected to get on
+// a runner holding held chunks of the host already, whose chunks got perChunk
+// each lately, measured over sharedBy chunks: the held chunks and it share the
+// sharedBy*perChunk the runner got in all, and it gets no more than one got lately.
+func chunkSpeed(perChunk float64, sharedBy, held int) float64 {
+	return perChunk * min(1, float64(max(sharedBy, 1))/float64(held+1))
 }
 
 // expire forgets what is of no use any more.
