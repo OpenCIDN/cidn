@@ -443,7 +443,7 @@ func TestOnlyTheFirstChunkAsksForTheIdentityEncoding(t *testing.T) {
 	}
 }
 
-// waitForChunkNames waits for the chunks createChunks creates in the background, then for no others.
+// waitForChunkNames waits for the chunks to be there, then for no others.
 func waitForChunkNames(t *testing.T, client *fake.Clientset, want ...string) {
 	t.Helper()
 	var got []string
@@ -469,6 +469,32 @@ func TestLaidOutBlobWithoutSkipHeadCreatesItsPartsFromPartOne(t *testing.T) {
 	c.handler(context.Background(), blob.Name)
 
 	waitForChunkNames(t, client, "blob:part:blob:1:00-0a", "blob:part:blob:2:0a-14")
+}
+
+// A chunk the apiserver refuses is not created by trying again in silence.
+func TestChunkThatCannotBeCreatedIsReported(t *testing.T) {
+	blob := newTestBlob()
+	blob.Spec.ChunksNumber, blob.Spec.ChunkSize = 3, 10
+	blob.Spec.MaximumRunning, blob.Spec.MaximumPending = 3, 2
+	blob.Status.Total, blob.Status.AcceptRanges = 30, true
+	c, client := newTestToChunkController(t, newTestStorage(t), blob, newTestMultipart(blob, 3, "upload-1"))
+	refused := apierrors.NewForbidden(v1alpha1.Resource("chunks"), "blob:part:blob:2:0a-14", fmt.Errorf("refused"))
+	client.PrependReactor("create", "chunks", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		if action.(clienttesting.CreateAction).GetObject().(*v1alpha1.Chunk).Name == "blob:part:blob:2:0a-14" {
+			return true, nil, refused
+		}
+		return false, nil, nil
+	})
+
+	err := c.toChunks(context.Background(), blob)
+
+	if !apierrors.IsForbidden(err) {
+		t.Errorf("toChunks returned %v, want the refusal of part 2", err)
+	}
+	// Returned only once the other chunk is created too.
+	if got, want := chunkNames(t, client), []string{"blob:part:blob:1:00-0a"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("chunks %v, want %v", got, want)
+	}
 }
 
 func getChunk(t *testing.T, client *fake.Clientset, name string) *v1alpha1.Chunk {

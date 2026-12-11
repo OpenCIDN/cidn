@@ -891,15 +891,27 @@ func shouldSkipChunk(mp *v1alpha1.Multipart, chunkIndex int64) bool {
 	return len(mp.UploadEtags[chunkIndex].Etags) != 0
 }
 
-// createChunks creates the specified number of chunks for the blob
+// createChunks creates the specified number of chunks for the blob. It returns
+// once every chunk it started on is created or failed to be, with the first
+// failure, so the caller logs it and comes back sooner.
 func (c *BlobToChunkController) createChunks(ctx context.Context, blob *v1alpha1.Blob, mp *v1alpha1.Multipart, toCreate int) error {
+	g, _ := errgroup.WithContext(ctx)
+	g.SetLimit(toCreate)
+
+	err := c.startChunks(ctx, g, blob, mp, toCreate)
+	if waitErr := g.Wait(); err == nil {
+		err = waitErr
+	}
+	return err
+}
+
+// startChunks starts the creation of the chunks in g, and returns the error that
+// kept it from going through all of them.
+func (c *BlobToChunkController) startChunks(ctx context.Context, g *errgroup.Group, blob *v1alpha1.Blob, mp *v1alpha1.Multipart, toCreate int) error {
 	created := 0
 	p0 := decimalStringLength(blob.Spec.ChunksNumber)
 	s0 := hexStringLength(blob.Status.Total)
 	lastName := "-"
-
-	g, _ := errgroup.WithContext(ctx)
-	g.SetLimit(toCreate)
 
 	for i := int64(0); i < blob.Spec.ChunksNumber && created < toCreate; i++ {
 		start := i * blob.Spec.ChunkSize
