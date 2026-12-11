@@ -20,6 +20,7 @@ import (
 	"compress/gzip"
 	"context"
 	"fmt"
+	"net"
 	"net/http"
 	"time"
 
@@ -32,6 +33,10 @@ import (
 	"k8s.io/client-go/util/flowcontrol"
 	"k8s.io/klog/v2"
 )
+
+// shutdownTimeout is how long the server waits for its requests to end before it
+// closes their connections.
+const shutdownTimeout = 10 * time.Second
 
 type flagpole struct {
 	Kubeconfig            string
@@ -73,6 +78,9 @@ func NewWebUICommand(ctx context.Context) *cobra.Command {
 			})
 			server := &http.Server{
 				Addr: fmt.Sprintf(":%d", flags.Port),
+				// Event streams end with the command: Shutdown waits for them, and
+				// would for as long as a page stays open.
+				BaseContext: func(net.Listener) context.Context { return ctx },
 				// Event streams stay open, so writes have no overall timeout; the
 				// handler bounds each of them instead.
 				ReadHeaderTimeout: 10 * time.Second,
@@ -80,15 +88,23 @@ func NewWebUICommand(ctx context.Context) *cobra.Command {
 				Handler: handlers.CompressHandlerLevel(handler, gzip.BestSpeed),
 			}
 
+			serveErr := make(chan error, 1)
 			go func() {
-				if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-					klog.Errorf("Error starting web UI server: %v", err)
-				}
+				serveErr <- server.ListenAndServe()
 			}()
 
-			<-ctx.Done()
-			if err := server.Shutdown(context.Background()); err != nil {
+			select {
+			case err := <-serveErr:
+				// Not left running without a server, as when the port is taken.
+				return fmt.Errorf("error serving the web UI: %v", err)
+			case <-ctx.Done():
+			}
+
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+			defer cancel()
+			if err := server.Shutdown(shutdownCtx); err != nil {
 				klog.Errorf("Error shutting down web UI server: %v", err)
+				_ = server.Close()
 			}
 			return nil
 		},
