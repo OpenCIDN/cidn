@@ -616,9 +616,12 @@ func TestFirstPartSkipsWhenEveryDestinationHoldsTheTotal(t *testing.T) {
 	chunk.Status.Retry = 1
 	chunk.Status.SourceProgress = 4096
 	status := processChunk(t, chunk).Status
-	if status.Phase != v1alpha1.ChunkPhaseSucceeded || len(status.Etags) != 0 || status.SourceProgress != 0 {
-		t.Errorf("got phase=%s etags=%v sourceProgress=%d conditions=%v, want Succeeded without etags and sourceProgress 0",
-			status.Phase, status.Etags, status.SourceProgress, status.Conditions)
+	if status.Phase != v1alpha1.ChunkPhaseSucceeded || len(status.Etags) != 0 || status.SourceProgress != 0 || !status.Skipped {
+		t.Errorf("got phase=%s etags=%v sourceProgress=%d skipped=%t conditions=%v, want Succeeded skipped without etags and sourceProgress 0",
+			status.Phase, status.Etags, status.SourceProgress, status.Skipped, status.Conditions)
+	}
+	if total, _ := v1alpha1.ParseResponseHeaders(status.SourceResponse.Headers, false); total != 70000 {
+		t.Errorf("the recorded source response gives a total of %d, want 70000 for the WebUI to size the skipped chunk", total)
 	}
 	for index, destination := range destinations {
 		if uploads := destination.received(); len(uploads) != 0 {
@@ -653,8 +656,9 @@ func TestFirstPartTransfersToEveryDestinationUnlessAllHoldTheTotal(t *testing.T)
 			destinations := []*testDestination{startDestination(t, "etag-0", nil), startDestination(t, "etag-1", nil)}
 			chunk := newFirstPartChunk(source, &v1alpha1.ChunkFirstPart{MinimumChunkSize: 5 << 20, ExistingSizes: test.sizes}, destinations...)
 			status := processChunk(t, chunk).Status
-			if status.Phase != v1alpha1.ChunkPhaseSucceeded || !reflect.DeepEqual(status.Etags, []string{"etag-0", "etag-1"}) {
-				t.Errorf("got phase=%s etags=%v conditions=%v, want Succeeded with both etags", status.Phase, status.Etags, status.Conditions)
+			if status.Phase != v1alpha1.ChunkPhaseSucceeded || !reflect.DeepEqual(status.Etags, []string{"etag-0", "etag-1"}) || status.Skipped {
+				t.Errorf("got phase=%s etags=%v skipped=%t conditions=%v, want Succeeded with both etags, not skipped",
+					status.Phase, status.Etags, status.Skipped, status.Conditions)
 			}
 			expectUploads(t, content, destinations...)
 		})

@@ -846,6 +846,7 @@ func (r *ChunkRunner) sourceRequest(ctx context.Context, chunk *v1alpha1.Chunk, 
 			s.Update(func(ss *v1alpha1.Chunk) *v1alpha1.Chunk {
 				// A retried chunk may still carry the progress of an earlier attempt.
 				ss.Status.SourceProgress = 0
+				ss.Status.Skipped = true
 				utils.SetChunkTerminalPhase(ss, v1alpha1.ChunkPhaseSucceeded)
 				return ss
 			})

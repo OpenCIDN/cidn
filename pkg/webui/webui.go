@@ -368,5 +368,12 @@ func trimChunk(obj any) (any, error) {
 	out.Status.CompletionTime = chunk.Status.CompletionTime
 	out.Status.Retryable = chunk.Status.Retryable
 	out.Status.Conditions = chunk.Status.Conditions
+	out.Status.Skipped = chunk.Status.Skipped
+	if chunk.Status.Skipped && out.Status.SourceResponse != nil {
+		// A skipped chunk is sized by the response it skipped on.
+		if n, ok := chunk.Status.SourceResponse.Headers["content-length"]; ok {
+			out.Status.SourceResponse.Headers = map[string]string{"content-length": n}
+		}
+	}
 	return out, nil
 }

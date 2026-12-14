@@ -114,6 +114,9 @@ type Entry struct {
 	RunningChunks   int64 `json:"runningChunks,omitempty"`
 	SucceededChunks int64 `json:"succeededChunks,omitempty"`
 	FailedChunks    int64 `json:"failedChunks,omitempty"`
+	// Skipped marks a chunk that succeeded without a transfer, as its destinations
+	// already held the content; its Total is then the size of that content.
+	Skipped bool `json:"skipped,omitempty"`
 
 	Members *MemberStats `json:"members,omitempty"`
 	Errors  []string     `json:"errors,omitempty"`
@@ -166,7 +169,7 @@ func sameContent(a, b *Entry) bool {
 	if a.ID != b.ID || a.Kind != b.Kind || a.Name != b.Name || a.Parent != b.Parent || a.Group != b.Group || a.Phase != b.Phase ||
 		a.Total != b.Total || a.Progress != b.Progress || a.ChunksNumber != b.ChunksNumber ||
 		a.PendingChunks != b.PendingChunks || a.RunningChunks != b.RunningChunks ||
-		a.SucceededChunks != b.SucceededChunks || a.FailedChunks != b.FailedChunks ||
+		a.SucceededChunks != b.SucceededChunks || a.FailedChunks != b.FailedChunks || a.Skipped != b.Skipped ||
 		a.Created != b.Created || a.groupIgnoreSize != b.groupIgnoreSize ||
 		a.Handler != b.Handler || a.Priority != b.Priority || a.Retry != b.Retry || a.MaxRetry != b.MaxRetry ||
 		a.Completed != b.Completed || a.StatusCode != b.StatusCode || a.TTL != b.TTL ||
@@ -387,6 +390,16 @@ func chunkToEntry(chunk *v1alpha1.Chunk) *Entry {
 	}
 	if chunk.Spec.Total > 0 {
 		e.Total = chunk.Spec.Total
+	}
+	if chunk.Status.Skipped && chunk.Status.Phase == v1alpha1.ChunkPhaseSucceeded {
+		e.Skipped = true
+		// A skipped first chunk was created before its size was known; the source
+		// response it skipped on tells the size its destinations already hold.
+		if e.Total == 0 && chunk.Status.SourceResponse != nil {
+			if total, _ := v1alpha1.ParseResponseHeaders(chunk.Status.SourceResponse.Headers, false); total > 0 {
+				e.Total = total
+			}
+		}
 	}
 	if chunk.Status.Phase == v1alpha1.ChunkPhaseFailed && chunk.Status.Retryable {
 		e.Phase = string(v1alpha1.ChunkPhaseRunning)

@@ -296,9 +296,10 @@ const pct = e => e.total > 0 ? (e.progress || 0) / e.total : (e.phase === 'Succe
 const lastActive = e => e.phase === 'Running' ? Infinity : e.active || 0;
 // duration is the time from creation to completion, in seconds; 0 if unknown.
 const duration = e => e.completed && e.created ? Math.max(0, e.completed - e.created) : 0;
+// A skipped chunk transferred nothing, so it has no speed.
 const avgSpeed = e => {
     const d = duration(e);
-    return d > 0 && e.phase === 'Succeeded' ? (e.total || e.progress || 0) / d : 0;
+    return d > 0 && e.phase === 'Succeeded' && !e.skipped ? (e.total || e.progress || 0) / d : 0;
 };
 // sortKeys map an entry to the value the list is sorted by (ascending). Keys are computed once
 // per entry before sorting rather than in every comparison.
@@ -760,7 +761,8 @@ function fillItemRow(row, e, d) {
     const errText = (e.errors || []).join(' | ');
     const showErr = !!errText;
     r.err.hidden = !showErr;
-    r.bar.hidden = showErr || !(e.total > 0 || e.members);
+    // A skipped chunk moved no bytes: a bar would only show an empty transfer.
+    r.bar.hidden = showErr || e.skipped || !(e.total > 0 || e.members);
     let width = '0';
     if (e.members) {
         // Groups show how their members are doing rather than bytes.
@@ -790,6 +792,7 @@ function fillItemRow(row, e, d) {
         parts.push(['speed', '↓ ' + fmtBytes(sp.speed) + '/s']);
     }
     if (e.phase === 'Running' && e.total > 0) parts.push(['', (Math.min(pct(e), 0.999) * 100).toFixed(1) + '%']);
+    if (e.skipped) parts.push(['skipped', 'skipped, already at destination']);
     if (e.phase === 'Succeeded' && duration(e)) {
         parts.push(['eta', fmtDuration(duration(e))]);
         if (avgSpeed(e)) parts.push(['speed', 'avg ' + fmtBytes(avgSpeed(e)) + '/s']);
@@ -1572,7 +1575,7 @@ function renderDrawer(force) {
     // A group mixes in members that finished long ago: it shows the work left, not a progress.
     if (isGroup) {
         if (remainingTitle(e)) row('Remaining', remainingTitle(e));
-    } else if (e.progress || e.total) row('Progress', `${fmtBytes(e.progress)}${e.total ? ` (${(pct(e) * 100).toFixed(1)}%)` : ''}`);
+    } else if (!e.skipped && (e.progress || e.total)) row('Progress', `${fmtBytes(e.progress)}${e.total ? ` (${(pct(e) * 100).toFixed(1)}%)` : ''}`);
     const sp = speeds.get(e.id);
     if (sp && sp.speed) row('Speed', `${fmtBytes(sp.speed)}/s${sp.eta ? ', ETA ' + fmtDuration(sp.eta) : ''}`);
     if (e.sources && e.sources.length) row('Source', e.sources.join(', '));
@@ -1585,6 +1588,7 @@ function renderDrawer(force) {
     }
     if (e.priority) row('Priority', String(e.priority));
     if (e.statusCode) row('Source status', httpStatus(e.statusCode));
+    if (e.skipped) row('Transfer', 'Skipped: every destination already held the content');
     if (e.retry || e.maxRetry) row('Retries', `${e.retry || 0}${e.maxRetry ? ' of ' + e.maxRetry : ''}`);
     if (e.chunksNumber) row('Chunks', `${e.succeededChunks || 0} succeeded, ${e.runningChunks || 0} running, ${e.pendingChunks || 0} pending, ${e.failedChunks || 0} failed of ${e.chunksNumber}`);
     if (e.members) row('Members', breakdown(e).map(p => p[1]).join(', '));

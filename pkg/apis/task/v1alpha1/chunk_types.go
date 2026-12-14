@@ -99,6 +99,10 @@ type ChunkStatus struct {
 	// Retryable indicates whether the chunk can be retried.
 	Retryable bool `json:"retryable,omitempty"`
 
+	// Skipped marks a chunk that succeeded without a transfer because every
+	// destination already held the content; SourceResponse gives its size.
+	Skipped bool `json:"skipped,omitempty"`
+
 	// CompletionTime represents the time when the chunk reached a terminal phase (Succeeded or Failed).
 	// This field is used to calculate the TTL for resource cleanup.
 	// +optional
