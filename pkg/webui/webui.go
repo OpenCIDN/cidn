@@ -364,6 +364,7 @@ func trimChunk(obj any) (any, error) {
 	out.Spec.MaximumRetry = chunk.Spec.MaximumRetry
 	// Keep only the host: URLs may carry tokens and are long.
 	out.Spec.Source.Request.URL = sourceHost(chunk.Spec.Source.Request.URL)
+	out.Spec.Source.Request.Method = chunk.Spec.Source.Request.Method
 	out.Status.Retry = chunk.Status.Retry
 	out.Status.CompletionTime = chunk.Status.CompletionTime
 	out.Status.Retryable = chunk.Status.Retryable

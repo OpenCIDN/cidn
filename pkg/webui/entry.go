@@ -18,6 +18,7 @@ package webui
 
 import (
 	"fmt"
+	"net/http"
 	"slices"
 	"sort"
 	"strings"
@@ -155,6 +156,9 @@ type Entry struct {
 
 	// groupIgnoreSize marks a part of another group member (group-ignore-size annotation).
 	groupIgnoreSize bool `json:"-"`
+	// bodiless marks a chunk whose request has no response body (a HEAD request), such as
+	// a manifest check: it has nothing to transfer, so its size is not unknown but zero.
+	bodiless bool `json:"-"`
 	// Part is groupIgnoreSize as sent to clients.
 	Part bool `json:"part,omitempty"`
 	// search is the lower-cased name, group and tags used for text search.
@@ -170,7 +174,7 @@ func sameContent(a, b *Entry) bool {
 		a.Total != b.Total || a.Progress != b.Progress || a.ChunksNumber != b.ChunksNumber ||
 		a.PendingChunks != b.PendingChunks || a.RunningChunks != b.RunningChunks ||
 		a.SucceededChunks != b.SucceededChunks || a.FailedChunks != b.FailedChunks || a.Skipped != b.Skipped ||
-		a.Created != b.Created || a.groupIgnoreSize != b.groupIgnoreSize ||
+		a.Created != b.Created || a.groupIgnoreSize != b.groupIgnoreSize || a.bodiless != b.bodiless ||
 		a.Handler != b.Handler || a.Priority != b.Priority || a.Retry != b.Retry || a.MaxRetry != b.MaxRetry ||
 		a.Completed != b.Completed || a.StatusCode != b.StatusCode || a.TTL != b.TTL ||
 		a.Active != b.Active || a.Remaining != b.Remaining || a.Unsized != b.Unsized {
@@ -380,6 +384,7 @@ func chunkToEntry(chunk *v1alpha1.Chunk) *Entry {
 		Retry:           chunk.Status.Retry,
 		MaxRetry:        chunk.Spec.MaximumRetry,
 		groupIgnoreSize: chunk.Annotations[v1alpha1.WebuiGroupIgnoreSizeAnnotation] == "true",
+		bodiless:        strings.EqualFold(chunk.Spec.Source.Request.Method, http.MethodHead),
 	}
 	e.Part = e.groupIgnoreSize
 	if blob := chunk.Annotations[blobNameAnnotation]; blob != "" {
@@ -427,7 +432,8 @@ type groupAgg struct {
 	// Like created it is not recomputed when members leave.
 	active int64
 	// remaining and unsized describe the unfinished members: the bytes they have left,
-	// and how many of them have no size yet.
+	// and how many of them have no size yet. Bodiless members have nothing to transfer
+	// and count in neither.
 	remaining, unsized int64
 }
 
@@ -467,7 +473,7 @@ func (g *groupAgg) apply(e *Entry, sign int64) {
 	if unfinished(e.Phase) {
 		if e.Total > 0 {
 			g.remaining += sign * max(0, e.Total-e.Progress)
-		} else {
+		} else if !e.bodiless {
 			g.unsized += sign
 		}
 	}

@@ -222,6 +222,32 @@ func TestGroupRemainingAndActivity(t *testing.T) {
 	check("released", PhasePartial, 0, 0, 2040)
 }
 
+// A HEAD chunk, such as a manifest check, has no body to transfer: it leaves no size unknown.
+func TestGroupHeadChunkIsNotUnsized(t *testing.T) {
+	head := &v1alpha1.Chunk{
+		ObjectMeta: metav1.ObjectMeta{Name: "tag", Annotations: map[string]string{
+			v1alpha1.WebuiDisplayNameAnnotation: "latest",
+			v1alpha1.WebuiGroupAnnotation:       "g",
+		}},
+		Spec: v1alpha1.ChunkSpec{Source: v1alpha1.ChunkHTTP{
+			Request: v1alpha1.ChunkHTTPRequest{Method: "HEAD", URL: "https://registry.example/v2/x/manifests/latest"},
+		}},
+		Status: v1alpha1.ChunkStatus{Phase: v1alpha1.ChunkPhaseRunning},
+	}
+	trimmed, _ := trimChunk(head)
+	s := NewStore()
+	s.Upsert(chunkToEntry(trimmed.(*v1alpha1.Chunk)))
+	if g := s.Get(groupID("g")); g.Phase != PhaseRunning || g.Remaining != 0 || g.Unsized != 0 {
+		t.Fatalf("head only: phase %s remaining %d unsized %d, want Running 0 0", g.Phase, g.Remaining, g.Unsized)
+	}
+
+	// A blob whose size is not known yet still counts as unsized next to it.
+	s.Upsert(&Entry{ID: blobID("b"), Kind: KindBlob, Name: "b", Group: "g", Phase: PhasePending})
+	if g := s.Get(groupID("g")); g.Unsized != 1 {
+		t.Fatalf("with a pending blob: unsized %d, want 1", g.Unsized)
+	}
+}
+
 func TestStoreSkipsNoopUpdates(t *testing.T) {
 	s := NewStore()
 	sub, _, _ := s.Subscribe(Filter{AnyPhase: true})
