@@ -761,7 +761,8 @@ function fillItemRow(row, e, d) {
     const errText = (e.errors || []).join(' | ');
     const showErr = !!errText;
     r.err.hidden = !showErr;
-    r.bar.hidden = showErr || !(e.total > 0 || e.members);
+    // A skipped chunk moved no bytes: a bar would only show an empty transfer.
+    r.bar.hidden = showErr || e.skipped || !(e.total > 0 || e.members);
     let width = '0';
     if (e.members) {
         // Groups show how their members are doing rather than bytes.
@@ -1574,7 +1575,7 @@ function renderDrawer(force) {
     // A group mixes in members that finished long ago: it shows the work left, not a progress.
     if (isGroup) {
         if (remainingTitle(e)) row('Remaining', remainingTitle(e));
-    } else if (e.progress || e.total) row('Progress', `${fmtBytes(e.progress)}${e.total ? ` (${(pct(e) * 100).toFixed(1)}%)` : ''}`);
+    } else if (!e.skipped && (e.progress || e.total)) row('Progress', `${fmtBytes(e.progress)}${e.total ? ` (${(pct(e) * 100).toFixed(1)}%)` : ''}`);
     const sp = speeds.get(e.id);
     if (sp && sp.speed) row('Speed', `${fmtBytes(sp.speed)}/s${sp.eta ? ', ETA ' + fmtDuration(sp.eta) : ''}`);
     if (e.sources && e.sources.length) row('Source', e.sources.join(', '));

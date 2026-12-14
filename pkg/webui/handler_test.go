@@ -429,8 +429,16 @@ func TestSkippedChunkEntryHasTheSourceSize(t *testing.T) {
 		Status: v1alpha1.ChunkStatus{
 			Phase:          v1alpha1.ChunkPhaseSucceeded,
 			Skipped:        true,
-			SourceResponse: &v1alpha1.ChunkHTTPResponse{StatusCode: http.StatusOK, Headers: map[string]string{"content-length": "70000"}},
+			SourceResponse: &v1alpha1.ChunkHTTPResponse{StatusCode: http.StatusOK, Headers: map[string]string{"content-length": "70000", "etag": "x"}},
 		},
+	}
+	// The informer cache holds chunks as trimChunk leaves them.
+	chunkToEntry := func(chunk *v1alpha1.Chunk) *Entry {
+		obj, _ := trimChunk(chunk)
+		return chunkToEntry(obj.(*v1alpha1.Chunk))
+	}
+	if obj, _ := trimChunk(chunk); len(obj.(*v1alpha1.Chunk).Status.SourceResponse.Headers) != 1 {
+		t.Fatalf("trimmed headers = %v, want only content-length", obj.(*v1alpha1.Chunk).Status.SourceResponse.Headers)
 	}
 	e := chunkToEntry(chunk)
 	if e == nil || !e.Skipped || e.Total != 70000 {
