@@ -1053,6 +1053,12 @@ main {
     color: var(--c-time);
 }
 
+/* A chunk that transferred nothing, as its destinations already held the content. */
+.skipped {
+    color: var(--c-succeeded);
+    font-style: italic;
+}
+
 .c-run {
     color: var(--c-running);
 }

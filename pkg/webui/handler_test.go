@@ -418,6 +418,41 @@ func TestChunkEntryNamesItsBlob(t *testing.T) {
 	}
 }
 
+// A skipped first chunk has no size in its spec: its entry takes the size of the
+// source response it skipped on, and is marked skipped.
+func TestSkippedChunkEntryHasTheSourceSize(t *testing.T) {
+	chunk := &v1alpha1.Chunk{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "blob:first:a",
+			Annotations: map[string]string{v1alpha1.WebuiDisplayNameAnnotation: "Part 1 of image-a"},
+		},
+		Status: v1alpha1.ChunkStatus{
+			Phase:          v1alpha1.ChunkPhaseSucceeded,
+			Skipped:        true,
+			SourceResponse: &v1alpha1.ChunkHTTPResponse{StatusCode: http.StatusOK, Headers: map[string]string{"content-length": "70000"}},
+		},
+	}
+	e := chunkToEntry(chunk)
+	if e == nil || !e.Skipped || e.Total != 70000 {
+		t.Fatalf("entry = %+v, want skipped with total 70000", e)
+	}
+
+	chunk.Status.Skipped = false
+	if e := chunkToEntry(chunk); e == nil || e.Skipped || e.Total != 0 {
+		t.Fatalf("entry = %+v, want a transferred chunk without a spec total to stay unsized", e)
+	}
+
+	chunk.Status.Skipped = true
+	chunk.Spec.Total = 30000
+	if e := chunkToEntry(chunk); e == nil || e.Total != 30000 {
+		t.Fatalf("entry = %+v, want the spec total to win", e)
+	}
+
+	if sameContent(&Entry{ID: "chunk:x"}, &Entry{ID: "chunk:x", Skipped: true}) {
+		t.Fatal("a skipped and a transferred entry are the same content")
+	}
+}
+
 // An entry is fetched by id whatever the filters of the stream; ids hold slashes
 // and colons, so the id is a query parameter.
 func TestEntryByID(t *testing.T) {

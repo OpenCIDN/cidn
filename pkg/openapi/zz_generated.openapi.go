@@ -1258,6 +1258,13 @@ func schema_pkg_apis_task_v1alpha1_ChunkStatus(ref common.ReferenceCallback) com
 							Format:      "",
 						},
 					},
+					"skipped": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Skipped marks a chunk that succeeded without a transfer because every destination already held the content; SourceResponse gives its size.",
+							Type:        []string{"boolean"},
+							Format:      "",
+						},
+					},
 					"completionTime": {
 						SchemaProps: spec.SchemaProps{
 							Description: "CompletionTime represents the time when the chunk reached a terminal phase (Succeeded or Failed). This field is used to calculate the TTL for resource cleanup.",
